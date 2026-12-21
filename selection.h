@@ -16,6 +16,7 @@ typedef struct {
 /* Start at -1 and advance to the next selected row, or return false at the end. */
 typedef bool (*NextSelected)(int *row, SelectedItem *item);
 
+bool validItemName(const wchar_t *name);
 bool joinPath(wchar_t *out, const wchar_t *base, const wchar_t *name);
 uint64_t selectedBytes(NextSelected next);
 /* Returns the number of characters including both final NULs, or zero on error. */

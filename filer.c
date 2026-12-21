@@ -15,7 +15,7 @@
 
 _Static_assert(MAX_PATH == PATH_CAPACITY, "Path buffer sizes must match");
 
-enum { OPEN = 101, UP, REFRESH, QUIT, FOCUS_TREE, FOCUS_LIST };
+enum { OPEN = 101, UP, REFRESH, QUIT, FOCUS_TREE, FOCUS_LIST, RENAME_ITEM };
 typedef struct {
     WCHAR name[MAX_PATH];
     FILETIME modified;
@@ -343,6 +343,93 @@ static void editFiles(UINT command)
         SendMessageW(window, WM_COMMAND, REFRESH, 0);
 }
 
+#define WM_RESELECT_RENAMED (WM_APP + 2)
+static WCHAR renamedFolder[MAX_PATH], renamedName[MAX_PATH];
+
+static BOOL canRename(HWND pane, HTREEITEM node)
+{
+    if (pane == tree) return node && TreeView_GetParent(tree, node);
+    return pane == list && ListView_GetSelectedCount(list) == 1;
+}
+
+static void beginRename(HWND pane, HTREEITEM node)
+{
+    if (!canRename(pane, node)) return;
+    SetFocus(pane);
+    if (pane == tree) {
+        TreeView_SelectItem(tree, node);
+        if (TreeView_GetSelection(tree) == node) TreeView_EditLabel(tree, node);
+    } else {
+        int row = ListView_GetNextItem(list, -1, LVNI_SELECTED);
+        if (row < 0 || row >= count) return;
+        ListView_EnsureVisible(list, row, FALSE);
+        HWND edit = ListView_EditLabel(list, row);
+        if (edit && !entries[row].folder) {
+            const WCHAR *name = entries[row].name;
+            const WCHAR *dot = wcsrchr(name, L'.');
+            if (dot && dot != name) SendMessageW(edit, EM_SETSEL, 0, dot - name);
+        }
+    }
+}
+
+static BOOL renameItem(const WCHAR *base, const WCHAR *oldName, const WCHAR *name)
+{
+    if (!name || !wcscmp(oldName, name)) return FALSE;
+    if (!validItemName(name)) {
+        report(name, ERROR_INVALID_NAME);
+        return FALSE;
+    }
+    WCHAR from[MAX_PATH], to[MAX_PATH];
+    if (!joinPath(from, base, oldName) || !joinPath(to, base, name)) {
+        report(name, ERROR_FILENAME_EXCED_RANGE);
+        return FALSE;
+    }
+    // MoveFileW never replaces an existing destination.
+    if (!MoveFileW(from, to)) {
+        report(to, GetLastError());
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static BOOL finishTreeRename(const TVITEMW *item)
+{
+    HTREEITEM parent = TreeView_GetParent(tree, item->hItem);
+    if (!parent || !item->pszText || item->hItem != TreeView_GetSelection(tree)) return FALSE;
+    WCHAR base[MAX_PATH], oldName[MAX_PATH];
+    nodeName(item->hItem, oldName);
+    if (!nodePath(parent, base) || !renameItem(base, oldName, item->pszText)) return FALSE;
+    joinPath(current, base, item->pszText);
+    updateStatus();
+    return TRUE;
+}
+
+static BOOL finishListRename(const LVITEMW *item)
+{
+    int row = item->iItem;
+    if (row < 0 || row >= count || !item->pszText) return FALSE;
+    if (!renameItem(current, entries[row].name, item->pszText)) return FALSE;
+    wcscpy(entries[row].name, item->pszText);
+    // Rebuild the virtual list only after the label editor has closed.
+    wcscpy(renamedFolder, current);
+    wcscpy(renamedName, item->pszText);
+    PostMessageW(window, WM_RESELECT_RENAMED, 0, 0);
+    return TRUE;
+}
+
+static void reselectRenamed(void)
+{
+    HTREEITEM node = TreeView_GetSelection(tree);
+    if (!node || wcscmp(current, renamedFolder) || !navigate(node, TRUE)) return;
+    for (int i = 0; i < count; ++i) {
+        if (wcscmp(entries[i].name, renamedName)) continue;
+        ListView_SetItemState(list, i, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+        ListView_SetSelectionMark(list, i);
+        ListView_EnsureVisible(list, i, FALSE);
+        break;
+    }
+}
+
 static void contextMenu(HWND pane, POINT screen)
 {
     enum { COPY_PATH = 201, PROPERTIES, TOGGLE };
@@ -404,6 +491,8 @@ static void contextMenu(HWND pane, POINT screen)
     if (node || row >= 0) {
         AppendMenuW(menu, MF_STRING, OPEN, L"開く(&O)");
         SetMenuDefaultItem(menu, OPEN, FALSE);
+        AppendMenuW(menu, canRename(pane, node) ? MF_STRING : MF_GRAYED,
+                    RENAME_ITEM, L"名前の変更(&M)\tF2");
         if (node) {
             TreeView_SelectDropTarget(tree, node);
             BOOL expanded = TreeView_GetItemState(tree, node, TVIS_EXPANDED);
@@ -431,6 +520,7 @@ static void contextMenu(HWND pane, POINT screen)
         if (node) TreeView_SelectItem(tree, node);
         else openEntry(row);
         break;
+    case RENAME_ITEM: beginRename(pane, node); break;
     case TOGGLE: TreeView_Expand(tree, node, TVE_TOGGLE); break;
     case UP:
     case REFRESH: SendMessageW(window, WM_COMMAND, command, 0); break;
@@ -456,6 +546,10 @@ static LRESULT notify(NMHDR *hdr)
         return TRUE; // Suppress the control's default WM_CONTEXTMENU.
     }
     if (hdr->hwndFrom == tree) {
+        if (hdr->code == TVN_BEGINLABELEDITW)
+            return !canRename(tree, ((NMTVDISPINFOW *)hdr)->item.hItem);
+        if (hdr->code == TVN_ENDLABELEDITW)
+            return finishTreeRename(&((NMTVDISPINFOW *)hdr)->item);
         NMTREEVIEWW *event = (NMTREEVIEWW *)hdr;
         if (hdr->code == TVN_SELCHANGINGW && event->itemNew.hItem)
             return !navigate(event->itemNew.hItem, FALSE);
@@ -463,6 +557,10 @@ static LRESULT notify(NMHDR *hdr)
             return !expandNode(event->itemNew.hItem);
     } else if (hdr->hwndFrom == list) {
         switch (hdr->code) {
+        case LVN_BEGINLABELEDITW:
+            return !canRename(list, NULL);
+        case LVN_ENDLABELEDITW:
+            return finishListRename(&((NMLVDISPINFOW *)hdr)->item);
         case LVN_GETDISPINFOW:
             display(&((NMLVDISPINFOW *)hdr)->item);
             break;
@@ -511,6 +609,8 @@ static HMENU makeMenu(void)
     AppendMenuW(view, MF_STRING, FOCUS_LIST, L"ファイル一覧(&L)\tCtrl+2");
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)file, L"ファイル(&F)");
     HMENU edit = CreatePopupMenu();
+    AppendMenuW(edit, MF_STRING, RENAME_ITEM, L"名前の変更(&M)\tF2");
+    AppendMenuW(edit, MF_SEPARATOR, 0, NULL);
     addEditItems(edit, TRUE);
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)edit, L"編集(&E)");
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)view, L"表示(&V)");
@@ -541,9 +641,9 @@ static BOOL createControls(HINSTANCE instance)
 {
     DWORD style = WS_VISIBLE | WS_CHILD;
     tree = CreateWindowExW(0, WC_TREEVIEWW, NULL, style | WS_TABSTOP | TVS_HASLINES |
-        TVS_LINESATROOT | TVS_HASBUTTONS | TVS_SHOWSELALWAYS, 0,0,0,0, window, (HMENU)1, instance, NULL);
+        TVS_EDITLABELS | TVS_LINESATROOT | TVS_HASBUTTONS | TVS_SHOWSELALWAYS, 0,0,0,0, window, (HMENU)1, instance, NULL);
     list = CreateWindowExW(0, WC_LISTVIEWW, NULL, style | WS_TABSTOP | LVS_REPORT |
-        LVS_SHAREIMAGELISTS | LVS_OWNERDATA | LVS_SHOWSELALWAYS | LVS_NOSORTHEADER, 0,0,0,0, window, (HMENU)2, instance, NULL);
+        LVS_EDITLABELS | LVS_SHAREIMAGELISTS | LVS_OWNERDATA | LVS_SHOWSELALWAYS | LVS_NOSORTHEADER, 0,0,0,0, window, (HMENU)2, instance, NULL);
     status = CreateWindowExW(0, STATUSCLASSNAMEW, NULL, style | SBARS_SIZEGRIP,
         0,0,0,0, window, (HMENU)3, instance, NULL);
     if (!tree || !list || !status) return FALSE;
@@ -609,6 +709,9 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
         }
         break;
+    case WM_RESELECT_RENAMED:
+        reselectRenamed();
+        return 0;
     case WM_UPDATE_SELECTION:
         selectionUpdatePending = FALSE;
         updateStatus();
@@ -622,6 +725,8 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                            GetFocus() == list && ListView_GetSelectedCount(list);
             EnableMenuItem((HMENU)wp, id, MF_BYCOMMAND | (enabled ? MF_ENABLED : MF_GRAYED));
         }
+        EnableMenuItem((HMENU)wp, RENAME_ITEM, MF_BYCOMMAND |
+                       (canRename(GetFocus(), TreeView_GetSelection(tree)) ? MF_ENABLED : MF_GRAYED));
         EnableMenuItem((HMENU)wp, OPEN, MF_BYCOMMAND |
                        (ListView_GetSelectedCount(list) ? MF_ENABLED : MF_GRAYED));
         return 0;
@@ -631,6 +736,7 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case FILE_COPY: case FILE_CUT: case FILE_PASTE: case FILE_RECYCLE: case FILE_ERASE:
             editFiles(LOWORD(wp));
             break;
+        case RENAME_ITEM: beginRename(GetFocus(), node); break;
         case OPEN: openEntry(ListView_GetNextItem(list, -1, LVNI_SELECTED)); break;
         case UP:
             if (node && TreeView_GetParent(tree, node))
@@ -675,6 +781,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR cmd, int show)
     ShowWindow(mainWindow, show);
     UpdateWindow(mainWindow);
     ACCEL keys[] = {
+        { FVIRTKEY, VK_F2, RENAME_ITEM },
         { FVIRTKEY | FCONTROL, 'C', FILE_COPY }, { FVIRTKEY | FCONTROL, 'X', FILE_CUT },
         { FVIRTKEY | FCONTROL, 'V', FILE_PASTE },
         { FVIRTKEY, VK_DELETE, FILE_RECYCLE }, { FVIRTKEY | FSHIFT, VK_DELETE, FILE_ERASE },
@@ -684,7 +791,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR cmd, int show)
     HACCEL accel = CreateAcceleratorTableW(keys, ARRAYSIZE(keys));
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
-        if (TranslateAcceleratorW(mainWindow, accel, &msg)) continue;
+        // Leave Ctrl+C/X/V and Delete to the inline text editor.
+        BOOL paneKey = msg.hwnd == tree || msg.hwnd == list || msg.hwnd == mainWindow;
+        if (paneKey && TranslateAcceleratorW(mainWindow, accel, &msg)) continue;
         if (msg.message == WM_KEYDOWN && msg.wParam == VK_TAB) {
             SetFocus(GetFocus() == tree ? list : tree);
             continue;

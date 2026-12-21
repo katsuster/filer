@@ -71,11 +71,24 @@ static void testPaths(void)
     CHECK(!selectedPaths(out, LENGTH(out), L"C:\\", 1, nextSelected));
 }
 
+static void testNames(void)
+{
+    const wchar_t *valid[] = { L"報告書 2026.txt", L".gitignore", L"資料", L"archive.tar.gz",
+                               L"CONtent", L"COM10.txt", L"a.b", L"file" };
+    const wchar_t *invalid[] = { L"", L".", L"..", L"end.", L"end ", L"a/b", L"..\\b",
+                                 L"x:y", L"file*", L"a?", L"<a>", L"a|b", L"\"a\"", L"a\tb",
+                                 L"con", L"PRN.txt", L"aux", L"NUL .txt", L"CoM1", L"lpt9.csv",
+                                 L"LPT².txt" };
+    for (size_t i = 0; i < LENGTH(valid); ++i) CHECK(validItemName(valid[i]));
+    for (size_t i = 0; i < LENGTH(invalid); ++i) CHECK(!validItemName(invalid[i]));
+}
+
 int main(void)
 {
+    testNames();
     testSizes();
     testJoin();
     testPaths();
-    puts("PASS: selectedBytes, joinPath, selectedPaths");
+    puts("PASS: validItemName, selectedBytes, joinPath, selectedPaths");
     return 0;
 }

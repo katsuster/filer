@@ -3,6 +3,8 @@
 #define COBJMACROS
 #include <windows.h>
 #include <shlobj.h>
+#include <shlwapi.h>
+#include <stdlib.h>
 #include "fileops.h"
 
 /* CF_HDROP uses a double-NUL-terminated list of absolute paths. */
@@ -104,26 +106,84 @@ static BOOL wantsMove(IDataObject *data)
     return move;
 }
 
-HRESULT pasteFiles(HWND owner, const WCHAR *folder)
+/* Snapshot CF_HDROP before calling the shell. Never hold the clipboard open
+   across a progress dialog or retry a possibly partial move. */
+static HRESULT pasteWithShell(HWND owner, const WCHAR *folder, BOOL *move, DWORD *sequence)
+{
+    WCHAR dest[MAX_PATH + 1] = {0};
+    if (wcslen(folder) >= MAX_PATH) return HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE);
+    wcscpy(dest, folder);
+    if (!OpenClipboard(owner)) return CLIPBRD_E_CANT_OPEN;
+
+    HRESULT hr = DV_E_FORMATETC;
+    WCHAR *paths = NULL;
+    HDROP drop = (HDROP)GetClipboardData(CF_HDROP);
+    UINT count = drop ? DragQueryFileW(drop, 0xffffffff, NULL, 0) : 0;
+    if (!count) goto done;
+    paths = calloc((size_t)count * MAX_PATH + 1, sizeof(WCHAR));
+    if (!paths) { hr = E_OUTOFMEMORY; goto done; }
+
+    WCHAR *p = paths;
+    for (UINT i = 0; i < count; ++i) {
+        UINT len = DragQueryFileW(drop, i, NULL, 0);
+        if (len >= MAX_PATH) { hr = HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE); goto done; }
+        if (!len || DragQueryFileW(drop, i, p, MAX_PATH) != len ||
+            PathIsRelativeW(p) || wcspbrk(p, L"*?")) goto done;
+        p += len + 1;
+    }
+    UINT format = RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT);
+    HGLOBAL effect = format ? GetClipboardData(format) : NULL;
+    if (effect && GlobalSize(effect) >= sizeof(DWORD)) {
+        DWORD *value = GlobalLock(effect);
+        if (!value) goto done;
+        *move = *value == DROPEFFECT_MOVE;
+        GlobalUnlock(effect);
+    }
+    *sequence = GetClipboardSequenceNumber();
+    hr = S_OK;
+done:
+    CloseClipboard();
+    if (SUCCEEDED(hr)) {
+        SHFILEOPSTRUCTW op = { .hwnd = owner, .wFunc = *move ? FO_MOVE : FO_COPY,
+            .pFrom = paths, .pTo = dest, .fFlags = FOF_ALLOWUNDO };
+        int result = SHFileOperationW(&op);
+        if (op.fAnyOperationsAborted) hr = HRESULT_FROM_WIN32(ERROR_CANCELLED);
+        else if (result) hr = E_FAIL;
+    }
+    free(paths);
+    return hr;
+}
+
+static HRESULT pasteWithOle(HWND owner, const WCHAR *folder, BOOL *move, DWORD *sequence)
 {
     IDataObject *data = NULL;
     HRESULT hr = OleGetClipboard(&data);
     if (FAILED(hr)) return hr;
-    BOOL move = wantsMove(data);
-    DWORD sequence = GetClipboardSequenceNumber();
+    *move = wantsMove(data);
+    *sequence = GetClipboardSequenceNumber();
     IShellItem *dest = NULL;
     IFileOperation *op = NULL;
     hr = SHCreateItemFromParsingName(folder, NULL, &IID_IShellItem, (void **)&dest);
     if (SUCCEEDED(hr)) {
         hr = beginOperation(owner, FOF_ALLOWUNDO, &op);
         if (SUCCEEDED(hr)) {
-            hr = move ? IFileOperation_MoveItems(op, (IUnknown *)data, dest)
+            hr = *move ? IFileOperation_MoveItems(op, (IUnknown *)data, dest)
                       : IFileOperation_CopyItems(op, (IUnknown *)data, dest);
         }
         IShellItem_Release(dest);
     }
     hr = finishOperation(op, hr);
     IDataObject_Release(data);
+    return hr;
+}
+
+HRESULT pasteFiles(HWND owner, const WCHAR *folder)
+{
+    BOOL move = FALSE;
+    DWORD sequence = 0;
+    BOOL wine = GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") != NULL;
+    HRESULT hr = wine ? pasteWithShell(owner, folder, &move, &sequence)
+                      : pasteWithOle(owner, folder, &move, &sequence);
     // A new clipboard selection made during the move must survive.
     if (move && hr == S_OK && sequence && OpenClipboard(owner)) {
         if (GetClipboardSequenceNumber() == sequence) EmptyClipboard();

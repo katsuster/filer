@@ -41,3 +41,27 @@ size_t selectedPaths(wchar_t *out, size_t capacity, const wchar_t *base,
     out[used] = L'\0';
     return used + 1;
 }
+
+bool validItemName(const wchar_t *name)
+{
+    size_t n = wcslen(name);
+    if (!n || name[n-1] == L'.' || name[n-1] == L' ') return false;
+    if (wcspbrk(name, L"<>:\"/\\|?*")) return false;
+    for (size_t i = 0; i < n; ++i)
+        if (name[i] < 32) return false;
+
+    // DOS device names remain reserved even when followed by an extension.
+    size_t stem = wcscspn(name, L".");
+    while (stem && name[stem-1] == L' ') --stem;
+    if (stem != 3 && stem != 4) return true;
+    wchar_t prefix[4] = {0};
+    for (size_t i = 0; i < 3; ++i) {
+        wchar_t c = name[i];
+        prefix[i] = c >= L'a' && c <= L'z' ? c - L'a' + L'A' : c;
+    }
+    if (stem == 3)
+        return wcscmp(prefix, L"CON") && wcscmp(prefix, L"PRN") &&
+               wcscmp(prefix, L"AUX") && wcscmp(prefix, L"NUL");
+    return (wcscmp(prefix, L"COM") && wcscmp(prefix, L"LPT")) ||
+           !wcschr(L"123456789¹²³", name[3]);
+}
