@@ -23,4 +23,7 @@ uint64_t selectedBytes(NextSelected next);
 size_t selectedPaths(wchar_t *out, size_t capacity, const wchar_t *base,
                      int expected, NextSelected next);
 
+void openRows(const int *rows, int n, bool separate,
+              bool (*confirm)(int), void (*openItem)(int, bool));
+
 #endif

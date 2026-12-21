@@ -65,3 +65,12 @@ bool validItemName(const wchar_t *name)
     return (wcscmp(prefix, L"COM") && wcscmp(prefix, L"LPT")) ||
            !wcschr(L"123456789¹²³", name[3]);
 }
+
+void openRows(const int *rows, int n, bool separate,
+              bool (*confirm)(int), void (*openItem)(int, bool))
+{
+    if (n >= 10 && !confirm(n)) return;
+    // Keep the original list intact when a batch includes folders.
+    for (int i = 0; i < n; ++i)
+        openItem(rows[i], separate || n > 1);
+}

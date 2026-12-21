@@ -83,12 +83,52 @@ static void testNames(void)
     for (size_t i = 0; i < LENGTH(invalid); ++i) CHECK(!validItemName(invalid[i]));
 }
 
+static int prompts, opened, expectedCount;
+static bool accept, expectedSeparate;
+static const int rows[] = { 0, 3, 4, 7, 11, 16, 21, 25, 31, 32, 35 };
+
+static bool confirmOpen(int n)
+{
+    CHECK(opened == 0);
+    CHECK(n == expectedCount);
+    ++prompts;
+    return accept;
+}
+
+static void recordOpen(int row, bool separate)
+{
+    CHECK(opened < expectedCount && rows[opened] == row);
+    CHECK(separate == expectedSeparate);
+    ++opened;
+}
+
+static void testOpen(void)
+{
+    for (int n = 0; n <= (int)LENGTH(rows); ++n) {
+        for (int yes = 0; yes <= 1; ++yes) {
+            prompts = opened = 0;
+            expectedCount = n;
+            expectedSeparate = n > 1;
+            accept = yes;
+            openRows(rows, n, false, confirmOpen, recordOpen);
+            CHECK(prompts == (n >= 10 ? 1 : 0));
+            CHECK(opened == (n >= 10 && !yes ? 0 : n));
+        }
+    }
+    prompts = opened = 0;
+    expectedCount = 1;
+    expectedSeparate = true;
+    openRows(rows, 1, true, confirmOpen, recordOpen);
+    CHECK(opened == 1 && !prompts);
+}
+
 int main(void)
 {
+    testOpen();
     testNames();
     testSizes();
     testJoin();
     testPaths();
-    puts("PASS: validItemName, selectedBytes, joinPath, selectedPaths");
+    puts("PASS: openRows, validItemName, selectedBytes, joinPath, selectedPaths");
     return 0;
 }

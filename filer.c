@@ -213,6 +213,15 @@ static DWORD scanDrives(Entry **items, int *n)
     return ERROR_SUCCESS;
 }
 
+static int *clickRows;
+static int clickRow, clickCount;
+
+static void clearClickSelection(void)
+{
+    free(clickRows);
+    clickRows = NULL;
+}
+
 static BOOL navigate(HTREEITEM node, BOOL refresh)
 {
     // An empty current path denotes the virtual drive list.
@@ -223,6 +232,7 @@ static BOOL navigate(HTREEITEM node, BOOL refresh)
     int n;
     DWORD err = computer ? scanDrives(&items, &n) : scan(path, FALSE, &items, &n);
     if (err) { report(computer ? computerLabel : path, err); return FALSE; }
+    clearClickSelection();
     ListView_SetItemCount(list, 0);
     free(entries);
     entries = items;
@@ -272,7 +282,7 @@ static void launchTreeNode(HTREEITEM node)
     else report(L"フォルダー", ERROR_FILENAME_EXCED_RANGE);
 }
 
-static void openEntry(int index, BOOL separate)
+static void openEntry(int index, bool separate)
 {
     if (index < 0 || index >= count) return;
     Entry *e = &entries[index];
@@ -304,6 +314,43 @@ static void openEntry(int index, BOOL separate)
         }
     }
     report(path, ERROR_OUTOFMEMORY);
+}
+
+static bool confirmOpen(int n)
+{
+    WCHAR message[128];
+    swprintf(message, ARRAYSIZE(message), L"選択した %d 件をすべて開きますか？", n);
+    return MessageBoxW(window, message, L"複数の項目を開く",
+                       MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES;
+}
+
+static int *selectedRows(int n)
+{
+    int *rows = calloc(n, sizeof *rows);
+    if (!rows) return NULL;
+    int row = -1;
+    for (int i = 0; i < n; ++i) {
+        row = ListView_GetNextItem(list, row, LVNI_SELECTED);
+        if (row < 0 || row >= count) {
+            free(rows);
+            return NULL;
+        }
+        rows[i] = row;
+    }
+    return rows;
+}
+
+static void openSelection(int index, bool separate)
+{
+    int n = ListView_GetSelectedCount(list);
+    if (!n) {
+        openEntry(index, separate);
+        return;
+    }
+    int *rows = selectedRows(n);
+    if (!rows) { report(current, ERROR_OUTOFMEMORY); return; }
+    openRows(rows, n, separate, confirmOpen, openEntry);
+    free(rows);
 }
 
 static void display(LVITEMW *item)
@@ -550,6 +597,36 @@ static int listRowAt(POINT point)
                                         : ListView_HitTest(list, &hit);
 }
 
+/* The first click can collapse a multi-selection before WM_LBUTTONDBLCLK. */
+static BOOL handleListClick(const MSG *msg)
+{
+    int row = listRowAt((POINT){ GET_X_LPARAM(msg->lParam), GET_Y_LPARAM(msg->lParam) });
+    if (msg->message == WM_LBUTTONDOWN) {
+        clearClickSelection();
+        int n = ListView_GetSelectedCount(list);
+        if (n > 1 && row >= 0 && ListView_GetItemState(list, row, LVIS_SELECTED)) {
+            clickRows = selectedRows(n);
+            clickCount = n;
+            clickRow = row;
+        }
+        return FALSE;
+    }
+    BOOL separate = (msg->wParam & MK_CONTROL) != 0;
+    if (clickRows && row == clickRow) {
+        int *rows = clickRows;
+        clickRows = NULL;
+        openRows(rows, clickCount, separate, confirmOpen, openEntry);
+        free(rows);
+        return TRUE;
+    }
+    clearClickSelection();
+    if (row >= 0 && row < count && separate) {
+        openSelection(row, true);
+        return TRUE;
+    }
+    return FALSE;
+}
+
 static void contextMenu(HWND pane, POINT screen)
 {
     enum { COPY_PATH = 201, PROPERTIES, TOGGLE };
@@ -647,7 +724,7 @@ static void contextMenu(HWND pane, POINT screen)
     case OPEN:
     case OPEN_NEW: {
         BOOL separate = command == OPEN_NEW || (GetKeyState(VK_CONTROL) & 0x8000);
-        if (!node) openEntry(row, separate);
+        if (!node) openSelection(row, separate);
         else if (separate) launchTreeNode(node);
         else TreeView_SelectItem(tree, node);
         break;
@@ -705,8 +782,7 @@ static LRESULT notify(NMHDR *hdr)
             break;
         case LVN_ITEMACTIVATE: {
             int index = ((NMITEMACTIVATE *)hdr)->iItem;
-            if (index < 0) index = ListView_GetNextItem(list, -1, LVNI_FOCUSED | LVNI_SELECTED);
-            openEntry(index, GetKeyState(VK_CONTROL) & 0x8000);
+            openSelection(index, GetKeyState(VK_CONTROL) & 0x8000);
             break;
         }
         }
@@ -953,11 +1029,7 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case OPEN_NEW: {
             BOOL separate = LOWORD(wp) == OPEN_NEW || (GetKeyState(VK_CONTROL) & 0x8000);
             if (GetFocus() == tree && separate) launchTreeNode(node);
-            else {
-                int row = ListView_GetNextItem(list, -1, LVNI_FOCUSED | LVNI_SELECTED);
-                if (row < 0) row = ListView_GetNextItem(list, -1, LVNI_SELECTED);
-                openEntry(row, separate);
-            }
+            else openSelection(-1, separate);
             break;
         }
         case UP:
@@ -1014,13 +1086,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR cmd, int show)
     HACCEL accel = CreateAcceleratorTableW(keys, ARRAYSIZE(keys));
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
-        if (msg.hwnd == list && msg.message == WM_LBUTTONDBLCLK && (msg.wParam & MK_CONTROL)) {
-            int row = listRowAt((POINT){ GET_X_LPARAM(msg.lParam), GET_Y_LPARAM(msg.lParam) });
-            if (row >= 0 && row < count && entries[row].folder) {
-                openEntry(row, TRUE);
-                continue;
-            }
-        }
+        if (msg.hwnd == list && (msg.message == WM_LBUTTONDOWN || msg.message == WM_LBUTTONDBLCLK)
+            && handleListClick(&msg)) continue;
         if (msg.hwnd == tree && (msg.message == WM_LBUTTONDOWN || msg.message == WM_LBUTTONDBLCLK)
             && (msg.wParam & MK_CONTROL)) {
             TVHITTESTINFO hit = { .pt = { GET_X_LPARAM(msg.lParam), GET_Y_LPARAM(msg.lParam) } };
@@ -1040,6 +1107,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR cmd, int show)
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    clearClickSelection();
     DestroyAcceleratorTable(accel);
     free(entries);
     OleUninitialize();
