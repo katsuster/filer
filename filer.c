@@ -17,6 +17,9 @@
 _Static_assert(MAX_PATH == PATH_CAPACITY, "Path buffer sizes must match");
 
 enum { OPEN = 101, UP, REFRESH, QUIT, FOCUS_TREE, FOCUS_LIST, RENAME_ITEM };
+enum { CMD_VIEW_DETAILS = 401, CMD_VIEW_ICONS, CMD_VIEW_LIST };
+static UINT viewMode = CMD_VIEW_DETAILS;
+static HMENU viewMenu;
 typedef struct {
     WCHAR name[MAX_PATH];
     FILETIME modified;
@@ -475,6 +478,32 @@ static void reselectRenamed(void)
     }
 }
 
+static void addViewItems(HMENU menu)
+{
+    AppendMenuW(menu, MF_STRING, CMD_VIEW_DETAILS, L"詳細(&D)");
+    AppendMenuW(menu, MF_STRING, CMD_VIEW_ICONS, L"アイコン(&I)");
+    AppendMenuW(menu, MF_STRING, CMD_VIEW_LIST, L"一覧(&S)");
+    CheckMenuRadioItem(menu, CMD_VIEW_DETAILS, CMD_VIEW_LIST, viewMode, MF_BYCOMMAND);
+}
+
+static void changeView(UINT mode)
+{
+    if (mode == viewMode) return;
+    int anchor = ListView_GetNextItem(list, -1, LVNI_FOCUSED);
+    if (anchor < 0) anchor = ListView_GetNextItem(list, -1, LVNI_SELECTED);
+
+    // Keep the virtual list, its selection and the report columns intact.
+    LONG_PTR style = GetWindowLongPtrW(list, GWL_STYLE) & ~LVS_TYPEMASK;
+    style |= mode == CMD_VIEW_ICONS ? LVS_ICON : mode == CMD_VIEW_LIST ? LVS_LIST : LVS_REPORT;
+    SetWindowLongPtrW(list, GWL_STYLE, style);
+    if (mode == CMD_VIEW_LIST) ListView_SetColumnWidth(list, 0, px(190));
+    if (mode == CMD_VIEW_ICONS) ListView_SetIconSpacing(list, px(108), px(86));
+    viewMode = mode;
+    CheckMenuRadioItem(viewMenu, CMD_VIEW_DETAILS, CMD_VIEW_LIST, mode, MF_BYCOMMAND);
+    if (anchor >= 0) ListView_EnsureVisible(list, anchor, FALSE);
+    InvalidateRect(list, NULL, TRUE);
+}
+
 static void contextMenu(HWND pane, POINT screen)
 {
     enum { COPY_PATH = 201, PROPERTIES, TOGGLE };
@@ -509,7 +538,8 @@ static void contextMenu(HWND pane, POINT screen)
         }
     } else {
         LVHITTESTINFO hit = { .pt = p };
-        row = ListView_SubItemHitTest(list, &hit);
+        row = viewMode == CMD_VIEW_DETAILS ? ListView_SubItemHitTest(list, &hit)
+                                       : ListView_HitTest(list, &hit);
         if (row >= 0 && !ListView_GetItemState(list, row, LVIS_SELECTED)) {
             ListView_SetItemState(list, -1, 0, LVIS_SELECTED);
             ListView_SetItemState(list, row, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
@@ -547,6 +577,10 @@ static void contextMenu(HWND pane, POINT screen)
     } else {
         HTREEITEM selected = TreeView_GetSelection(tree);
         BOOL canGoUp = selected && TreeView_GetParent(tree, selected);
+        if (pane == list) {
+            addViewItems(menu);
+            AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+        }
         AppendMenuW(menu, canGoUp ? MF_STRING : MF_GRAYED, UP, L"上の階層へ(&U)\tAlt+↑");
         AppendMenuW(menu, MF_STRING, REFRESH, L"最新の情報に更新(&R)\tF5");
     }
@@ -570,6 +604,7 @@ static void contextMenu(HWND pane, POINT screen)
         break;
     case RENAME_ITEM: beginRename(pane, node); break;
     case TOGGLE: TreeView_Expand(tree, node, TVE_TOGGLE); break;
+    case CMD_VIEW_DETAILS: case CMD_VIEW_ICONS: case CMD_VIEW_LIST:
     case UP:
     case REFRESH: SendMessageW(window, WM_COMMAND, command, 0); break;
     case FILE_COPY: case FILE_CUT: case FILE_PASTE: case FILE_RECYCLE: case FILE_ERASE:
@@ -650,6 +685,9 @@ static HMENU makeMenu(void)
     AppendMenuW(file, MF_STRING, OPEN, L"開く(&O)\tEnter");
     AppendMenuW(file, MF_SEPARATOR, 0, NULL);
     AppendMenuW(file, MF_STRING, QUIT, L"終了(&X)\tAlt+F4");
+    viewMenu = view;
+    addViewItems(view);
+    AppendMenuW(view, MF_SEPARATOR, 0, NULL);
     AppendMenuW(view, MF_STRING, UP, L"上の階層へ(&U)\tAlt+↑");
     AppendMenuW(view, MF_STRING, REFRESH, L"最新の情報に更新(&R)\tF5");
     AppendMenuW(view, MF_SEPARATOR, 0, NULL);
@@ -708,7 +746,7 @@ static BOOL createControls(HINSTANCE instance)
     DWORD style = WS_VISIBLE | WS_CHILD;
     tree = CreateWindowExW(0, WC_TREEVIEWW, NULL, style | WS_TABSTOP | TVS_HASLINES |
         TVS_EDITLABELS | TVS_LINESATROOT | TVS_HASBUTTONS | TVS_SHOWSELALWAYS, 0,0,0,0, window, (HMENU)1, instance, NULL);
-    list = CreateWindowExW(0, WC_LISTVIEWW, NULL, style | WS_TABSTOP | LVS_REPORT |
+    list = CreateWindowExW(0, WC_LISTVIEWW, NULL, style | WS_TABSTOP | LVS_REPORT | LVS_AUTOARRANGE |
         LVS_EDITLABELS | LVS_SHAREIMAGELISTS | LVS_OWNERDATA | LVS_SHOWSELALWAYS | LVS_NOSORTHEADER, 0,0,0,0, window, (HMENU)2, instance, NULL);
     status = CreateWindowExW(0, STATUSCLASSNAMEW, NULL, style | SBARS_SIZEGRIP,
         0,0,0,0, window, (HMENU)3, instance, NULL);
@@ -727,6 +765,9 @@ static BOOL createControls(HINSTANCE instance)
     folderIcon = info.iIcon;
     TreeView_SetImageList(tree, images, TVSIL_NORMAL);
     ListView_SetImageList(list, images, LVSIL_SMALL);
+    HIMAGELIST largeImages = (HIMAGELIST)SHGetFileInfoW(L"folder", FILE_ATTRIBUTE_DIRECTORY,
+        &info, sizeof info, SHGFI_SYSICONINDEX | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES);
+    ListView_SetImageList(list, largeImages ? largeImages : images, LVSIL_NORMAL);
     layout();
     loadTreeRoots();
     return TRUE;
@@ -799,6 +840,9 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_COMMAND: {
         HTREEITEM node = TreeView_GetSelection(tree);
         switch (LOWORD(wp)) {
+        case CMD_VIEW_DETAILS: case CMD_VIEW_ICONS: case CMD_VIEW_LIST:
+            changeView(LOWORD(wp));
+            break;
         case FILE_COPY: case FILE_CUT: case FILE_PASTE: case FILE_RECYCLE: case FILE_ERASE:
             editFiles(LOWORD(wp));
             break;
