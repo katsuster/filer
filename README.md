@@ -44,3 +44,16 @@ Windows x64 用のファイル管理アプリです。Windows 上で `build/File
 ## ビルド
 
 Linux で GNU Make と MinGW-w64 の x86_64 用 GCC、windres を用意して、プロジェクトのルートで `make` を実行します。出力先は `build/Filer.exe` です。
+
+## ユニットテスト
+
+アプリと同じ `selection.c` を `tests/test_selection.c` から呼び出します。選択サイズの合計、パスの結合、ファイル操作に渡すパス一覧を検証します。選択状態はテスト内で再現するため、実際のファイルやクリップボードは変更しません。Windows の画面操作やシェルによる移動・削除は対象外です。
+
+| Linux でのコマンド | 動作 |
+| --- | --- |
+| `make test` | ホストの C11 コンパイラでビルドして実行。Wine や MinGW-w64 は不要 |
+| `make test-windows` | MinGW-w64 で Windows x64 用のコンソール版テストを生成 |
+| `make test-wine` | Windows 版テストをビルドして Wine で実行 |
+| `make clean` | アプリとテストの生成物を削除 |
+
+Windows では、生成した `build/test-selection.exe` を PowerShell から `.\build\test-selection.exe` で実行します。成功すると `PASS` を表示して終了コード 0 を返します。失敗すると該当する行番号と条件を表示し、非ゼロで終了します。

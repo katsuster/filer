@@ -11,6 +11,9 @@
 #include <limits.h>
 #include "resource.h"
 #include "fileops.h"
+#include "selection.h"
+
+_Static_assert(MAX_PATH == PATH_CAPACITY, "Path buffer sizes must match");
 
 enum { OPEN = 101, UP, REFRESH, QUIT, FOCUS_TREE, FOCUS_LIST };
 typedef struct {
@@ -39,17 +42,6 @@ static void report(const WCHAR *path, DWORD code)
     MessageBoxW(window, msg, L"Filer", MB_OK | MB_ICONWARNING);
 }
 
-static BOOL join(WCHAR *out, const WCHAR *base, const WCHAR *name)
-{
-    size_t n = wcslen(base);
-    BOOL slash = n && base[n-1] != L'\\';
-    if (n + slash + wcslen(name) >= MAX_PATH) return FALSE;
-    wcscpy(out, base);
-    if (slash) wcscat(out, L"\\");
-    wcscat(out, name);
-    return TRUE;
-}
-
 static int compare(const void *a, const void *b)
 {
     const Entry *x = a, *y = b;
@@ -64,7 +56,7 @@ static DWORD scan(const WCHAR *path, BOOL dirsOnly, Entry **result, int *length)
     WIN32_FIND_DATAW data;
     *result = NULL;
     *length = 0;
-    if (!join(pattern, path, L"*")) return ERROR_FILENAME_EXCED_RANGE;
+    if (!joinPath(pattern, path, L"*")) return ERROR_FILENAME_EXCED_RANGE;
     HANDLE h = FindFirstFileW(pattern, &data);
     if (h == INVALID_HANDLE_VALUE) {
         DWORD err = GetLastError();
@@ -117,7 +109,7 @@ static BOOL nodePath(HTREEITEM node, WCHAR *path)
     HTREEITEM parent = TreeView_GetParent(tree, node);
     nodeName(node, name);
     if (!parent) { wcscpy(path, name); return TRUE; }
-    return nodePath(parent, base) && join(path, base, name);
+    return nodePath(parent, base) && joinPath(path, base, name);
 }
 
 static HTREEITEM addNode(HTREEITEM parent, WCHAR *name, int icon)
@@ -161,20 +153,19 @@ static BOOL expandNode(HTREEITEM node)
 #define WM_UPDATE_SELECTION (WM_APP + 1)
 static BOOL selectionUpdatePending;
 
-static ULONGLONG selectedBytes(void)
+static bool nextSelected(int *row, SelectedItem *item)
 {
-    ULONGLONG total = 0;
-    int row = -1;
-    while ((row = ListView_GetNextItem(list, row, LVNI_SELECTED)) >= 0 && row < count) {
-        if (!entries[row].folder) total += entries[row].size;
-    }
-    return total;
+    *row = ListView_GetNextItem(list, *row, LVNI_SELECTED);
+    if (*row < 0 || *row >= count) return false;
+    const Entry *e = &entries[*row];
+    *item = (SelectedItem){ e->name, e->size, e->folder };
+    return true;
 }
 
 static void updateStatus(void)
 {
     WCHAR summary[128], size[64];
-    StrFormatByteSizeW(selectedBytes(), size, ARRAYSIZE(size));
+    StrFormatByteSizeW(selectedBytes(nextSelected), size, ARRAYSIZE(size));
     swprintf(summary, ARRAYSIZE(summary), L"  フォルダー %d    ファイル %d    選択 %u 件    合計 %ls",
              folders, count - folders, (unsigned)ListView_GetSelectedCount(list), size);
     SendMessageW(status, SB_SETTEXTW, 0, (LPARAM)current);
@@ -208,7 +199,7 @@ static void openEntry(int index)
     if (index < 0 || index >= count) return;
     Entry *e = &entries[index];
     WCHAR path[MAX_PATH];
-    if (!join(path, current, e->name)) { report(current, ERROR_FILENAME_EXCED_RANGE); return; }
+    if (!joinPath(path, current, e->name)) { report(current, ERROR_FILENAME_EXCED_RANGE); return; }
     if (!e->folder) {
         SHELLEXECUTEINFOW info = { .cbSize = sizeof info, .hwnd = window,
             .fMask = SEE_MASK_FLAG_NO_UI, .lpFile = path, .lpDirectory = current,
@@ -326,21 +317,17 @@ static void editFiles(UINT command)
     } else {
         int n = ListView_GetSelectedCount(list);
         if (!n || GetFocus() != list) return;
-        WCHAR *paths = calloc((size_t)n * MAX_PATH + 1, sizeof(WCHAR));
+        size_t capacity = (size_t)n * MAX_PATH + 1;
+        WCHAR *paths = calloc(capacity, sizeof(WCHAR));
         if (!paths) { report(current, ERROR_OUTOFMEMORY); return; }
-        WCHAR *end = paths;
-        int row = -1;
-        for (int i = 0; i < n; ++i) {
-            row = ListView_GetNextItem(list, row, LVNI_SELECTED);
-            if (row < 0 || row >= count || !join(end, current, entries[row].name)) {
-                free(paths);
-                report(current, ERROR_FILENAME_EXCED_RANGE);
-                return;
-            }
-            end += wcslen(end) + 1;
+        size_t chars = selectedPaths(paths, capacity, current, n, nextSelected);
+        if (!chars) {
+            free(paths);
+            report(current, ERROR_FILENAME_EXCED_RANGE);
+            return;
         }
         if (command == FILE_COPY || command == FILE_CUT) {
-            hr = putFiles(window, paths, (size_t)(end - paths) + 1, command == FILE_CUT);
+            hr = putFiles(window, paths, chars, command == FILE_CUT);
         } else {
             if (!confirmDelete(paths, n, command == FILE_RECYCLE)) {
                 free(paths);
@@ -403,7 +390,7 @@ static void contextMenu(HWND pane, POINT screen)
     if (node) {
         if (!nodePath(node, path)) { report(L"フォルダー", ERROR_FILENAME_EXCED_RANGE); return; }
     } else if (row >= 0) {
-        if (row >= count || !join(path, current, entries[row].name)) {
+        if (row >= count || !joinPath(path, current, entries[row].name)) {
             report(current, ERROR_FILENAME_EXCED_RANGE);
             return;
         }
