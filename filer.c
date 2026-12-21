@@ -4,6 +4,7 @@
 #include <windowsx.h>
 #include <commctrl.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <shlwapi.h>
 #include <stdio.h>
 #include <stdint.h>
@@ -29,6 +30,9 @@ static HWND previousFocus;
 static Entry *entries;
 static int count, folders, folderIcon, split, dpi;
 static WCHAR current[MAX_PATH];
+static HTREEITEM desktopNode, computerNode;
+static WCHAR computerLabel[] = L"マイコンピュータ";
+static WCHAR desktopPath[MAX_PATH];
 static BOOL dragging;
 
 static int px(int v) { return MulDiv(v, dpi, 96); }
@@ -105,10 +109,15 @@ static void nodeName(HTREEITEM node, WCHAR *name)
 
 static BOOL nodePath(HTREEITEM node, WCHAR *path)
 {
+    if (!node || node == computerNode) return FALSE;
+    if (node == desktopNode) {
+        wcscpy(path, desktopPath);
+        return TRUE;
+    }
     WCHAR name[MAX_PATH], base[MAX_PATH];
     HTREEITEM parent = TreeView_GetParent(tree, node);
     nodeName(node, name);
-    if (!parent) { wcscpy(path, name); return TRUE; }
+    if (parent == computerNode) { wcscpy(path, name); return TRUE; }
     return nodePath(parent, base) && joinPath(path, base, name);
 }
 
@@ -129,7 +138,7 @@ static void populate(HTREEITEM node, Entry *items, int n)
     int hasChildren = 0;
     for (int i = n - 1; i >= 0; --i) {
         if (!items[i].folder) continue;
-        addNode(node, items[i].name, folderIcon);
+        addNode(node, items[i].name, items[i].icon);
         hasChildren = 1;
     }
     TVITEMW item = { .mask = TVIF_CHILDREN, .hItem = node, .cChildren = hasChildren };
@@ -138,7 +147,7 @@ static void populate(HTREEITEM node, Entry *items, int n)
 
 static BOOL expandNode(HTREEITEM node)
 {
-    if (TreeView_GetChild(tree, node)) return TRUE;
+    if (node == computerNode || TreeView_GetChild(tree, node)) return TRUE;
     WCHAR path[MAX_PATH];
     if (!nodePath(node, path)) { report(L"フォルダー", ERROR_FILENAME_EXCED_RANGE); return FALSE; }
     Entry *items;
@@ -165,21 +174,52 @@ static bool nextSelected(int *row, SelectedItem *item)
 static void updateStatus(void)
 {
     WCHAR summary[128], size[64];
-    StrFormatByteSizeW(selectedBytes(nextSelected), size, ARRAYSIZE(size));
-    swprintf(summary, ARRAYSIZE(summary), L"  フォルダー %d    ファイル %d    選択 %u 件    合計 %ls",
-             folders, count - folders, (unsigned)ListView_GetSelectedCount(list), size);
-    SendMessageW(status, SB_SETTEXTW, 0, (LPARAM)current);
+    unsigned selected = ListView_GetSelectedCount(list);
+    if (current[0]) {
+        StrFormatByteSizeW(selectedBytes(nextSelected), size, ARRAYSIZE(size));
+        swprintf(summary, ARRAYSIZE(summary), L"  フォルダー %d    ファイル %d    選択 %u 件    合計 %ls",
+                 folders, count - folders, selected, size);
+    } else {
+        swprintf(summary, ARRAYSIZE(summary), L"  ドライブ %d    選択 %u 件", count, selected);
+    }
+    SendMessageW(status, SB_SETTEXTW, 0, (LPARAM)(current[0] ? current : computerLabel));
     SendMessageW(status, SB_SETTEXTW, 1, (LPARAM)summary);
+}
+
+static DWORD scanDrives(Entry **items, int *n)
+{
+    DWORD mask = GetLogicalDrives();
+    if (!mask) {
+        DWORD err = GetLastError();
+        return err ? err : ERROR_INVALID_DRIVE;
+    }
+    *items = calloc(26, sizeof **items);
+    if (!*items) return ERROR_OUTOFMEMORY;
+    *n = 0;
+    for (int i = 0; i < 26; ++i) {
+        if (!(mask & (1u << i))) continue;
+        Entry *drive = &(*items)[(*n)++];
+        wcscpy(drive->name, L"A:\\");
+        drive->name[0] += i;
+        drive->folder = TRUE;
+        SHFILEINFOW info = {0};
+        SHGetFileInfoW(drive->name, FILE_ATTRIBUTE_DIRECTORY, &info, sizeof info,
+                       SHGFI_SYSICONINDEX | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES);
+        drive->icon = info.iIcon;
+    }
+    return ERROR_SUCCESS;
 }
 
 static BOOL navigate(HTREEITEM node, BOOL refresh)
 {
-    WCHAR path[MAX_PATH];
-    if (!nodePath(node, path)) { report(L"フォルダー", ERROR_FILENAME_EXCED_RANGE); return FALSE; }
+    // An empty current path denotes the virtual drive list.
+    WCHAR path[MAX_PATH] = L"";
+    BOOL computer = node == computerNode;
+    if (!computer && !nodePath(node, path)) { report(L"フォルダー", ERROR_FILENAME_EXCED_RANGE); return FALSE; }
     Entry *items;
     int n;
-    DWORD err = scan(path, FALSE, &items, &n);
-    if (err) { report(path, err); return FALSE; }
+    DWORD err = computer ? scanDrives(&items, &n) : scan(path, FALSE, &items, &n);
+    if (err) { report(computer ? computerLabel : path, err); return FALSE; }
     ListView_SetItemCount(list, 0);
     free(entries);
     entries = items;
@@ -243,6 +283,7 @@ static void display(LVITEMW *item)
     switch (item->iSubItem) {
     case 0: text = e->name; break;
     case 1: {
+        if (!current[0]) break;
         FILETIME local;
         SYSTEMTIME t;
         if (FileTimeToLocalFileTime(&e->modified, &local) && FileTimeToSystemTime(&local, &t))
@@ -310,6 +351,7 @@ static BOOL confirmDelete(const WCHAR *paths, int n, BOOL recycle)
 
 static void editFiles(UINT command)
 {
+    if (!current[0]) return;
     HRESULT hr;
     if (command == FILE_PASTE) {
         if (!canPaste()) return;
@@ -348,8 +390,11 @@ static WCHAR renamedFolder[MAX_PATH], renamedName[MAX_PATH];
 
 static BOOL canRename(HWND pane, HTREEITEM node)
 {
-    if (pane == tree) return node && TreeView_GetParent(tree, node);
-    return pane == list && ListView_GetSelectedCount(list) == 1;
+    if (pane == tree) {
+        HTREEITEM parent = node ? TreeView_GetParent(tree, node) : NULL;
+        return parent && parent != computerNode;
+    }
+    return pane == list && current[0] && ListView_GetSelectedCount(list) == 1;
 }
 
 static void beginRename(HWND pane, HTREEITEM node)
@@ -395,7 +440,7 @@ static BOOL renameItem(const WCHAR *base, const WCHAR *oldName, const WCHAR *nam
 static BOOL finishTreeRename(const TVITEMW *item)
 {
     HTREEITEM parent = TreeView_GetParent(tree, item->hItem);
-    if (!parent || !item->pszText || item->hItem != TreeView_GetSelection(tree)) return FALSE;
+    if (!parent || parent == computerNode || !item->pszText || item->hItem != TreeView_GetSelection(tree)) return FALSE;
     WCHAR base[MAX_PATH], oldName[MAX_PATH];
     nodeName(item->hItem, oldName);
     if (!nodePath(parent, base) || !renameItem(base, oldName, item->pszText)) return FALSE;
@@ -407,7 +452,7 @@ static BOOL finishTreeRename(const TVITEMW *item)
 static BOOL finishListRename(const LVITEMW *item)
 {
     int row = item->iItem;
-    if (row < 0 || row >= count || !item->pszText) return FALSE;
+    if (!current[0] || row < 0 || row >= count || !item->pszText) return FALSE;
     if (!renameItem(current, entries[row].name, item->pszText)) return FALSE;
     wcscpy(entries[row].name, item->pszText);
     // Rebuild the virtual list only after the label editor has closed.
@@ -439,7 +484,7 @@ static void contextMenu(HWND pane, POINT screen)
     HTREEITEM node = NULL;
     int row = -1;
     RECT rect = {0};
-    WCHAR path[MAX_PATH];
+    WCHAR path[MAX_PATH] = {0};
     SetFocus(pane);
 
     if (pane == tree) {
@@ -474,7 +519,9 @@ static void contextMenu(HWND pane, POINT screen)
         screen = (POINT){ max(0, rect.left) + px(12), rect.bottom ? rect.bottom : px(32) };
         ClientToScreen(pane, &screen);
     }
-    if (node) {
+    if (node && node == computerNode) {
+        path[0] = 0;
+    } else if (node) {
         if (!nodePath(node, path)) { report(L"フォルダー", ERROR_FILENAME_EXCED_RANGE); return; }
     } else if (row >= 0) {
         if (row >= count || !joinPath(path, current, entries[row].name)) {
@@ -482,7 +529,6 @@ static void contextMenu(HWND pane, POINT screen)
             return;
         }
     } else {
-        if (!current[0]) return;
         wcscpy(path, current);
     }
 
@@ -504,13 +550,15 @@ static void contextMenu(HWND pane, POINT screen)
         AppendMenuW(menu, canGoUp ? MF_STRING : MF_GRAYED, UP, L"上の階層へ(&U)\tAlt+↑");
         AppendMenuW(menu, MF_STRING, REFRESH, L"最新の情報に更新(&R)\tF5");
     }
-    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
-    if (pane == list) {
-        addEditItems(menu, row >= 0);
+    if (path[0]) {
         AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+        if (pane == list && current[0]) {
+            addEditItems(menu, row >= 0);
+            AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+        }
+        AppendMenuW(menu, MF_STRING, COPY_PATH, L"パスをコピー(&A)");
+        AppendMenuW(menu, MF_STRING, PROPERTIES, L"プロパティ(&P)");
     }
-    AppendMenuW(menu, MF_STRING, COPY_PATH, L"パスをコピー(&A)");
-    AppendMenuW(menu, MF_STRING, PROPERTIES, L"プロパティ(&P)");
     UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
                                   screen.x, screen.y, 0, window, NULL);
     DestroyMenu(menu);
@@ -527,7 +575,7 @@ static void contextMenu(HWND pane, POINT screen)
     case FILE_COPY: case FILE_CUT: case FILE_PASTE: case FILE_RECYCLE: case FILE_ERASE:
         editFiles(command);
         break;
-    case COPY_PATH: copyPath(path); break;
+    case COPY_PATH: if (path[0]) copyPath(path); break;
     case PROPERTIES: {
         SHELLEXECUTEINFOW info = { .cbSize = sizeof info, .hwnd = window,
             .fMask = SEE_MASK_INVOKEIDLIST | SEE_MASK_FLAG_NO_UI,
@@ -617,23 +665,41 @@ static HMENU makeMenu(void)
     return menu;
 }
 
-static void drives(void)
+static void loadTreeRoots(void)
 {
-    WCHAR cwd[MAX_PATH], root[] = L"A:\\";
+    WCHAR cwd[MAX_PATH];
     DWORD len = GetCurrentDirectoryW(MAX_PATH, cwd);
     if (!len || len >= MAX_PATH || cwd[1] != L':') wcscpy(cwd, L"C:\\");
-    DWORD mask = GetLogicalDrives();
+    SHSTOCKICONINFO stock = { .cbSize = sizeof stock };
+    int icon = folderIcon;
+    if (SUCCEEDED(SHGetStockIconInfo(SIID_DESKTOPPC, SHGSI_SYSICONINDEX | SHGSI_SMALLICON, &stock)))
+        icon = stock.iSysImageIndex;
+    computerNode = addNode(TVI_ROOT, computerLabel, icon);
     HTREEITEM start = NULL;
-    for (int i = 25; i >= 0; --i) {
-        if (!(mask & (1u << i))) continue;
-        root[0] = L'A' + i;
-        SHFILEINFOW info = {0};
-        SHGetFileInfoW(root, FILE_ATTRIBUTE_DIRECTORY, &info, sizeof info,
-                       SHGFI_SYSICONINDEX | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES);
-        HTREEITEM node = addNode(TVI_ROOT, root, info.iIcon);
-        if (!_wcsnicmp(root, cwd, 3)) start = node;
+    Entry *drives;
+    int n;
+    if (computerNode && !scanDrives(&drives, &n)) {
+        populate(computerNode, drives, n);
+        free(drives);
+        TreeView_Expand(tree, computerNode, TVE_EXPAND);
+        for (HTREEITEM drive = TreeView_GetChild(tree, computerNode); drive;
+             drive = TreeView_GetNextSibling(tree, drive)) {
+            WCHAR root[MAX_PATH];
+            nodeName(drive, root);
+            if (!start || !_wcsnicmp(root, cwd, 3)) start = drive;
+        }
     }
-    if (!start) start = TreeView_GetRoot(tree);
+    // addNode inserts at the top. Keep the initial drive selection unchanged.
+    if (SHGetFolderPathW(NULL, CSIDL_DESKTOPDIRECTORY, NULL, SHGFP_TYPE_CURRENT,
+                         desktopPath) == S_OK && desktopPath[0]) {
+        SHFILEINFOW info = {0};
+        int icon = folderIcon;
+        if (SHGetFileInfoW(desktopPath, 0, &info, sizeof info, SHGFI_SYSICONINDEX | SHGFI_SMALLICON))
+            icon = info.iIcon;
+        desktopNode = addNode(TVI_ROOT, L"デスクトップ", icon);
+        if (!start) start = desktopNode;
+    }
+    if (!start) start = computerNode;
     if (start) TreeView_SelectItem(tree, start);
 }
 
@@ -662,7 +728,7 @@ static BOOL createControls(HINSTANCE instance)
     TreeView_SetImageList(tree, images, TVSIL_NORMAL);
     ListView_SetImageList(list, images, LVSIL_SMALL);
     layout();
-    drives();
+    loadTreeRoots();
     return TRUE;
 }
 
@@ -722,7 +788,7 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if ((HMENU)wp != GetMenu(hwnd)) break;
         for (UINT id = FILE_COPY; id <= FILE_ERASE; ++id) {
             BOOL enabled = id == FILE_PASTE ? canPaste() :
-                           GetFocus() == list && ListView_GetSelectedCount(list);
+                           current[0] && GetFocus() == list && ListView_GetSelectedCount(list);
             EnableMenuItem((HMENU)wp, id, MF_BYCOMMAND | (enabled ? MF_ENABLED : MF_GRAYED));
         }
         EnableMenuItem((HMENU)wp, RENAME_ITEM, MF_BYCOMMAND |
