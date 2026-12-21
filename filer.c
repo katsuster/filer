@@ -9,6 +9,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <limits.h>
+#include "resource.h"
 
 enum { OPEN = 101, UP, REFRESH, QUIT, FOCUS_TREE, FOCUS_LIST };
 typedef struct {
@@ -562,10 +563,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR cmd, int show)
     dpi = GetDeviceCaps(dc, LOGPIXELSX);
     ReleaseDC(NULL, dc);
     split = px(255);
-    WNDCLASSW cls = { .lpfnWndProc = proc, .hInstance = instance, .lpszClassName = L"FilerWindow",
-        .hCursor = LoadCursorW(NULL, IDC_ARROW), .hIcon = LoadIconW(NULL, IDI_APPLICATION),
+    WNDCLASSEXW cls = { .cbSize = sizeof cls, .lpfnWndProc = proc, .hInstance = instance, .lpszClassName = L"FilerWindow",
+        .hCursor = LoadCursorW(NULL, IDC_ARROW), 
+        .hIcon = LoadIconW(instance, MAKEINTRESOURCEW(IDI_FILER)),
+        .hIconSm = LoadImageW(instance, MAKEINTRESOURCEW(IDI_FILER), IMAGE_ICON,
+                              GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED),
         .hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1) };
-    if (!RegisterClassW(&cls)) return 1;
+    if (!RegisterClassExW(&cls)) return 1;
     HWND mainWindow = CreateWindowW(cls.lpszClassName, L"Filer", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         CW_USEDEFAULT, CW_USEDEFAULT, px(1020), px(660), NULL, makeMenu(), instance, NULL);
     if (!mainWindow) return 1;

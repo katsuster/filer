@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="back" x2="0" y2="1">
+      <stop stop-color="#ffb933"/><stop offset="1" stop-color="#e87508"/>
+    </linearGradient>
+    <linearGradient id="front" x2="0" y2="1">
+      <stop stop-color="#ffe885"/><stop offset=".55" stop-color="#ffcb39"/><stop offset="1" stop-color="#ffa51b"/>
+    </linearGradient>
+    <linearGradient id="rim" x2=".4" y2="1">
+      <stop stop-color="#2567a3"/><stop offset="1" stop-color="#102951"/>
+    </linearGradient>
+    <linearGradient id="glass" x2=".7" y2="1">
+      <stop stop-color="#f1ffff"/><stop offset=".55" stop-color="#9ee8ff"/><stop offset="1" stop-color="#49b7fa"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#back)" stroke="#db780c" stroke-width="4"
+        d="M10 180V45Q10 27 28 27H83Q93 27 100 35L116 51H197Q214 51 214 68V180Z"/>
+  <rect fill="#fff7dc" x="24" y="68" width="176" height="65" rx="9"/>
+  <path fill="url(#front)" stroke="#e48a10" stroke-width="4"
+        d="M5 100Q4 84 20 84H208Q224 84 222 100L212 185Q210 200 194 200H33Q17 200 15 185Z"/>
+  <path d="M10 102Q8 89 21 89H207Q219 89 217 102" stroke="#fff4b3" stroke-width="5" fill="none"/>
+  <g stroke-linecap="round">
+    <path d="M186 183L232 229" stroke="#112950" stroke-width="34"/>
+    <path d="M204 201L232 229" stroke="#267bdb" stroke-width="23"/>
+    <path d="M207 198L234 225" stroke="#65bcff" stroke-width="6"/>
+    <circle cx="153" cy="150" r="61" fill="url(#rim)"/>
+    <circle cx="153" cy="150" r="45" fill="url(#glass)" stroke="#e8fcff" stroke-width="5"/>
+    <path d="M123 149A30 30 0 0 1 151 120" fill="none" stroke="white" stroke-width="9"/>
+  </g>
+</svg>
