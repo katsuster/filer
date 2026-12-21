@@ -158,11 +158,25 @@ static BOOL expandNode(HTREEITEM node)
     return n > 0;
 }
 
+#define WM_UPDATE_SELECTION (WM_APP + 1)
+static BOOL selectionUpdatePending;
+
+static ULONGLONG selectedBytes(void)
+{
+    ULONGLONG total = 0;
+    int row = -1;
+    while ((row = ListView_GetNextItem(list, row, LVNI_SELECTED)) >= 0 && row < count) {
+        if (!entries[row].folder) total += entries[row].size;
+    }
+    return total;
+}
+
 static void updateStatus(void)
 {
-    WCHAR summary[128];
-    swprintf(summary, ARRAYSIZE(summary), L"  フォルダー %d    ファイル %d    選択 %u",
-             folders, count - folders, (unsigned)ListView_GetSelectedCount(list));
+    WCHAR summary[128], size[64];
+    StrFormatByteSizeW(selectedBytes(), size, ARRAYSIZE(size));
+    swprintf(summary, ARRAYSIZE(summary), L"  フォルダー %d    ファイル %d    選択 %u 件    合計 %ls",
+             folders, count - folders, (unsigned)ListView_GetSelectedCount(list), size);
     SendMessageW(status, SB_SETTEXTW, 0, (LPARAM)current);
     SendMessageW(status, SB_SETTEXTW, 1, (LPARAM)summary);
 }
@@ -467,7 +481,9 @@ static LRESULT notify(NMHDR *hdr)
             break;
         case LVN_ITEMCHANGED:
         case LVN_ODSTATECHANGED:
-            updateStatus();
+            // Coalesce notifications from a single multi-selection gesture.
+            if (!selectionUpdatePending)
+                selectionUpdatePending = PostMessageW(window, WM_UPDATE_SELECTION, 0, 0);
             break;
         case LVN_ITEMACTIVATE: {
             int index = ((NMITEMACTIVATE *)hdr)->iItem;
@@ -487,7 +503,7 @@ static void layout(void)
     SendMessageW(status, WM_SIZE, 0, 0);
     GetWindowRect(status, &bar);
     int height = max(0, rc.bottom - (bar.bottom - bar.top));
-    int parts[] = { max(px(120), rc.right - px(290)), -1 };
+    int parts[] = { max(px(72), rc.right - px(430)), -1 };
     SendMessageW(status, SB_SETPARTS, 2, (LPARAM)parts);
     split = max(px(130), min(split, rc.right - px(260)));
     int left = split + px(5);
@@ -606,6 +622,10 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
         }
         break;
+    case WM_UPDATE_SELECTION:
+        selectionUpdatePending = FALSE;
+        updateStatus();
+        return 0;
     case WM_NOTIFY:
         return notify((NMHDR *)lp);
     case WM_INITMENU:
