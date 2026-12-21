@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <limits.h>
 #include "resource.h"
+#include "fileops.h"
 
 enum { OPEN = 101, UP, REFRESH, QUIT, FOCUS_TREE, FOCUS_LIST };
 typedef struct {
@@ -269,6 +270,78 @@ static void copyPath(const WCHAR *path)
     MessageBoxW(window, L"パスをクリップボードにコピーできませんでした。", L"Filer", MB_ICONWARNING);
 }
 
+static BOOL canPaste(void)
+{
+    return current[0] && IsClipboardFormatAvailable(CF_HDROP);
+}
+
+static void addEditItems(HMENU menu, BOOL selection)
+{
+    if (selection) {
+        AppendMenuW(menu, MF_STRING, FILE_COPY, L"コピー(&C)\tCtrl+C");
+        AppendMenuW(menu, MF_STRING, FILE_CUT, L"切り取り(&X)\tCtrl+X");
+    }
+    AppendMenuW(menu, canPaste() ? MF_STRING : MF_GRAYED, FILE_PASTE, L"貼り付け(&V)\tCtrl+V");
+    if (selection) {
+        AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+        AppendMenuW(menu, MF_STRING, FILE_RECYCLE, L"ごみ箱に移動(&D)\tDel");
+        AppendMenuW(menu, MF_STRING, FILE_ERASE, L"完全に削除(&K)...\tShift+Del");
+    }
+}
+
+static BOOL confirmDelete(const WCHAR *paths, int n, BOOL recycle)
+{
+    WCHAR target[MAX_PATH + 64], message[1024];
+    if (n == 1)
+        swprintf(target, ARRAYSIZE(target), L"「%ls」", paths);
+    else
+        swprintf(target, ARRAYSIZE(target), L"「%ls」で選択した %d 件", current, n);
+    swprintf(message, ARRAYSIZE(message), recycle
+        ? L"%lsをごみ箱に移動しますか？"
+        : L"%lsを完全に削除しますか？\n\nごみ箱には移動しません。この操作は元に戻せません。", target);
+    return MessageBoxW(window, message, recycle ? L"ごみ箱に移動" : L"完全に削除",
+                       MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
+}
+
+static void editFiles(UINT command)
+{
+    HRESULT hr;
+    if (command == FILE_PASTE) {
+        if (!canPaste()) return;
+        hr = pasteFiles(window, current);
+    } else {
+        int n = ListView_GetSelectedCount(list);
+        if (!n || GetFocus() != list) return;
+        WCHAR *paths = calloc((size_t)n * MAX_PATH + 1, sizeof(WCHAR));
+        if (!paths) { report(current, ERROR_OUTOFMEMORY); return; }
+        WCHAR *end = paths;
+        int row = -1;
+        for (int i = 0; i < n; ++i) {
+            row = ListView_GetNextItem(list, row, LVNI_SELECTED);
+            if (row < 0 || row >= count || !join(end, current, entries[row].name)) {
+                free(paths);
+                report(current, ERROR_FILENAME_EXCED_RANGE);
+                return;
+            }
+            end += wcslen(end) + 1;
+        }
+        if (command == FILE_COPY || command == FILE_CUT) {
+            hr = putFiles(window, paths, (size_t)(end - paths) + 1, command == FILE_CUT);
+        } else {
+            if (!confirmDelete(paths, n, command == FILE_RECYCLE)) {
+                free(paths);
+                return;
+            }
+            hr = deleteFiles(window, paths, command == FILE_RECYCLE);
+        }
+        free(paths);
+    }
+    if (FAILED(hr) && hr != HRESULT_FROM_WIN32(ERROR_CANCELLED) && hr != E_ABORT)
+        report(L"ファイル操作に失敗しました。", (DWORD)hr);
+    if (command != FILE_COPY && command != FILE_CUT)
+        SendMessageW(window, WM_COMMAND, REFRESH, 0);
+}
+
 static void contextMenu(HWND pane, POINT screen)
 {
     enum { COPY_PATH = 201, PROPERTIES, TOGGLE };
@@ -342,7 +415,11 @@ static void contextMenu(HWND pane, POINT screen)
         AppendMenuW(menu, MF_STRING, REFRESH, L"最新の情報に更新(&R)\tF5");
     }
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(menu, MF_STRING, COPY_PATH, L"パスをコピー(&C)");
+    if (pane == list) {
+        addEditItems(menu, row >= 0);
+        AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    }
+    AppendMenuW(menu, MF_STRING, COPY_PATH, L"パスをコピー(&A)");
     AppendMenuW(menu, MF_STRING, PROPERTIES, L"プロパティ(&P)");
     UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
                                   screen.x, screen.y, 0, window, NULL);
@@ -356,6 +433,9 @@ static void contextMenu(HWND pane, POINT screen)
     case TOGGLE: TreeView_Expand(tree, node, TVE_TOGGLE); break;
     case UP:
     case REFRESH: SendMessageW(window, WM_COMMAND, command, 0); break;
+    case FILE_COPY: case FILE_CUT: case FILE_PASTE: case FILE_RECYCLE: case FILE_ERASE:
+        editFiles(command);
+        break;
     case COPY_PATH: copyPath(path); break;
     case PROPERTIES: {
         SHELLEXECUTEINFOW info = { .cbSize = sizeof info, .hwnd = window,
@@ -427,6 +507,9 @@ static HMENU makeMenu(void)
     AppendMenuW(view, MF_STRING, FOCUS_TREE, L"フォルダーツリー(&T)\tCtrl+1");
     AppendMenuW(view, MF_STRING, FOCUS_LIST, L"ファイル一覧(&L)\tCtrl+2");
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)file, L"ファイル(&F)");
+    HMENU edit = CreatePopupMenu();
+    addEditItems(edit, TRUE);
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)edit, L"編集(&E)");
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)view, L"表示(&V)");
     return menu;
 }
@@ -527,12 +610,20 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return notify((NMHDR *)lp);
     case WM_INITMENU:
         if ((HMENU)wp != GetMenu(hwnd)) break;
+        for (UINT id = FILE_COPY; id <= FILE_ERASE; ++id) {
+            BOOL enabled = id == FILE_PASTE ? canPaste() :
+                           GetFocus() == list && ListView_GetSelectedCount(list);
+            EnableMenuItem((HMENU)wp, id, MF_BYCOMMAND | (enabled ? MF_ENABLED : MF_GRAYED));
+        }
         EnableMenuItem((HMENU)wp, OPEN, MF_BYCOMMAND |
                        (ListView_GetSelectedCount(list) ? MF_ENABLED : MF_GRAYED));
         return 0;
     case WM_COMMAND: {
         HTREEITEM node = TreeView_GetSelection(tree);
         switch (LOWORD(wp)) {
+        case FILE_COPY: case FILE_CUT: case FILE_PASTE: case FILE_RECYCLE: case FILE_ERASE:
+            editFiles(LOWORD(wp));
+            break;
         case OPEN: openEntry(ListView_GetNextItem(list, -1, LVNI_SELECTED)); break;
         case UP:
             if (node && TreeView_GetParent(tree, node))
@@ -556,7 +647,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR cmd, int show)
 {
     (void)prev;
     (void)cmd;
-    HRESULT com = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    HRESULT com = OleInitialize(NULL);
+    if (FAILED(com)) { report(L"OLE", (DWORD)com); return 1; }
     INITCOMMONCONTROLSEX controls = { sizeof controls, ICC_WIN95_CLASSES };
     InitCommonControlsEx(&controls);
     HDC dc = GetDC(NULL);
@@ -576,6 +668,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR cmd, int show)
     ShowWindow(mainWindow, show);
     UpdateWindow(mainWindow);
     ACCEL keys[] = {
+        { FVIRTKEY | FCONTROL, 'C', FILE_COPY }, { FVIRTKEY | FCONTROL, 'X', FILE_CUT },
+        { FVIRTKEY | FCONTROL, 'V', FILE_PASTE },
+        { FVIRTKEY, VK_DELETE, FILE_RECYCLE }, { FVIRTKEY | FSHIFT, VK_DELETE, FILE_ERASE },
         { FVIRTKEY, VK_F5, REFRESH }, { FVIRTKEY | FALT, VK_UP, UP },
         { FVIRTKEY | FCONTROL, '1', FOCUS_TREE }, { FVIRTKEY | FCONTROL, '2', FOCUS_LIST }
     };
@@ -592,6 +687,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR cmd, int show)
     }
     DestroyAcceleratorTable(accel);
     free(entries);
-    if (SUCCEEDED(com)) CoUninitialize();
+    OleUninitialize();
     return 0;
 }
