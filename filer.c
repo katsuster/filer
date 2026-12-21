@@ -1,0 +1,593 @@
+#define _UNICODE
+#define _WIN32_WINNT 0x0601
+#include <windows.h>
+#include <windowsx.h>
+#include <commctrl.h>
+#include <shellapi.h>
+#include <shlwapi.h>
+#include <stdio.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <limits.h>
+
+enum { OPEN = 101, UP, REFRESH, QUIT, FOCUS_TREE, FOCUS_LIST };
+typedef struct {
+    WCHAR name[MAX_PATH];
+    FILETIME modified;
+    ULONGLONG size;
+    BOOL folder;
+    int icon;
+} Entry;
+
+static HWND window, tree, list, status;
+static HWND previousFocus;
+static Entry *entries;
+static int count, folders, folderIcon, split, dpi;
+static WCHAR current[MAX_PATH];
+static BOOL dragging;
+
+static int px(int v) { return MulDiv(v, dpi, 96); }
+
+static void report(const WCHAR *path, DWORD code)
+{
+    WCHAR reason[512] = L"", msg[1024];
+    FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+                   NULL, code, 0, reason, ARRAYSIZE(reason), NULL);
+    swprintf(msg, ARRAYSIZE(msg), L"%ls\n\n%ls (%lu)", path, reason, code);
+    MessageBoxW(window, msg, L"Filer", MB_OK | MB_ICONWARNING);
+}
+
+static BOOL join(WCHAR *out, const WCHAR *base, const WCHAR *name)
+{
+    size_t n = wcslen(base);
+    BOOL slash = n && base[n-1] != L'\\';
+    if (n + slash + wcslen(name) >= MAX_PATH) return FALSE;
+    wcscpy(out, base);
+    if (slash) wcscat(out, L"\\");
+    wcscat(out, name);
+    return TRUE;
+}
+
+static int compare(const void *a, const void *b)
+{
+    const Entry *x = a, *y = b;
+    if (x->folder != y->folder) return y->folder - x->folder;
+    return StrCmpLogicalW(x->name, y->name);
+}
+
+/* Commit a new listing only after enumeration succeeds. */
+static DWORD scan(const WCHAR *path, BOOL dirsOnly, Entry **result, int *length)
+{
+    WCHAR pattern[MAX_PATH];
+    WIN32_FIND_DATAW data;
+    *result = NULL;
+    *length = 0;
+    if (!join(pattern, path, L"*")) return ERROR_FILENAME_EXCED_RANGE;
+    HANDLE h = FindFirstFileW(pattern, &data);
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+        return err == ERROR_FILE_NOT_FOUND ? ERROR_SUCCESS : err;
+    }
+    Entry *items = NULL;
+    int n = 0, capacity = 0;
+    DWORD err = ERROR_SUCCESS;
+    do {
+        BOOL folder = !!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
+        if ((dirsOnly && !folder) || !wcscmp(data.cFileName, L".") ||
+            !wcscmp(data.cFileName, L"..")) continue;
+        if (n == capacity) {
+            if (capacity > INT_MAX / 2) { err = ERROR_OUTOFMEMORY; break; }
+            capacity = capacity ? capacity * 2 : 64;
+            Entry *tmp = realloc(items, (size_t)capacity * sizeof *items);
+            if (!tmp) { err = ERROR_OUTOFMEMORY; break; }
+            items = tmp;
+        }
+        Entry *e = &items[n++];
+        wcscpy(e->name, data.cFileName);
+        e->folder = folder;
+        e->modified = data.ftLastWriteTime;
+        e->size = ((ULONGLONG)data.nFileSizeHigh << 32) | data.nFileSizeLow;
+        e->icon = folder ? folderIcon : -1;
+    } while (FindNextFileW(h, &data));
+    if (!err) {
+        err = GetLastError();
+        if (err == ERROR_NO_MORE_FILES) err = ERROR_SUCCESS;
+    }
+    FindClose(h);
+    if (err) { free(items); return err; }
+    if (n > 1) qsort(items, n, sizeof *items, compare);
+    *result = items;
+    *length = n;
+    return ERROR_SUCCESS;
+}
+
+static void nodeName(HTREEITEM node, WCHAR *name)
+{
+    TVITEMW item = { .mask = TVIF_TEXT, .hItem = node,
+                     .pszText = name, .cchTextMax = MAX_PATH };
+    name[0] = 0;
+    TreeView_GetItem(tree, &item);
+}
+
+static BOOL nodePath(HTREEITEM node, WCHAR *path)
+{
+    WCHAR name[MAX_PATH], base[MAX_PATH];
+    HTREEITEM parent = TreeView_GetParent(tree, node);
+    nodeName(node, name);
+    if (!parent) { wcscpy(path, name); return TRUE; }
+    return nodePath(parent, base) && join(path, base, name);
+}
+
+static HTREEITEM addNode(HTREEITEM parent, WCHAR *name, int icon)
+{
+    TVINSERTSTRUCTW ins = { .hParent = parent, .hInsertAfter = TVI_FIRST };
+    ins.item.mask = TVIF_TEXT | TVIF_CHILDREN | TVIF_IMAGE | TVIF_SELECTEDIMAGE;
+    ins.item.pszText = name;
+    ins.item.cChildren = 1;
+    ins.item.iImage = ins.item.iSelectedImage = icon;
+    return TreeView_InsertItem(tree, &ins);
+}
+
+static void populate(HTREEITEM node, Entry *items, int n)
+{
+    HTREEITEM child;
+    while ((child = TreeView_GetChild(tree, node))) TreeView_DeleteItem(tree, child);
+    int hasChildren = 0;
+    for (int i = n - 1; i >= 0; --i) {
+        if (!items[i].folder) continue;
+        addNode(node, items[i].name, folderIcon);
+        hasChildren = 1;
+    }
+    TVITEMW item = { .mask = TVIF_CHILDREN, .hItem = node, .cChildren = hasChildren };
+    TreeView_SetItem(tree, &item);
+}
+
+static BOOL expandNode(HTREEITEM node)
+{
+    if (TreeView_GetChild(tree, node)) return TRUE;
+    WCHAR path[MAX_PATH];
+    if (!nodePath(node, path)) { report(L"フォルダー", ERROR_FILENAME_EXCED_RANGE); return FALSE; }
+    Entry *items;
+    int n;
+    DWORD err = scan(path, TRUE, &items, &n);
+    if (err) { report(path, err); return FALSE; }
+    populate(node, items, n);
+    free(items);
+    return n > 0;
+}
+
+static void updateStatus(void)
+{
+    WCHAR summary[128];
+    swprintf(summary, ARRAYSIZE(summary), L"  フォルダー %d    ファイル %d    選択 %u",
+             folders, count - folders, (unsigned)ListView_GetSelectedCount(list));
+    SendMessageW(status, SB_SETTEXTW, 0, (LPARAM)current);
+    SendMessageW(status, SB_SETTEXTW, 1, (LPARAM)summary);
+}
+
+static BOOL navigate(HTREEITEM node, BOOL refresh)
+{
+    WCHAR path[MAX_PATH];
+    if (!nodePath(node, path)) { report(L"フォルダー", ERROR_FILENAME_EXCED_RANGE); return FALSE; }
+    Entry *items;
+    int n;
+    DWORD err = scan(path, FALSE, &items, &n);
+    if (err) { report(path, err); return FALSE; }
+    ListView_SetItemCount(list, 0);
+    free(entries);
+    entries = items;
+    count = n;
+    folders = 0;
+    while (folders < n && entries[folders].folder) ++folders;
+    wcscpy(current, path);
+    if (refresh) populate(node, entries, count);
+    ListView_SetItemCount(list, count);
+    if (count) ListView_EnsureVisible(list, 0, FALSE);
+    updateStatus();
+    return TRUE;
+}
+
+static void openEntry(int index)
+{
+    if (index < 0 || index >= count) return;
+    Entry *e = &entries[index];
+    WCHAR path[MAX_PATH];
+    if (!join(path, current, e->name)) { report(current, ERROR_FILENAME_EXCED_RANGE); return; }
+    if (!e->folder) {
+        SHELLEXECUTEINFOW info = { .cbSize = sizeof info, .hwnd = window,
+            .fMask = SEE_MASK_FLAG_NO_UI, .lpFile = path, .lpDirectory = current,
+            .nShow = SW_SHOWNORMAL };
+        if (!ShellExecuteExW(&info)) report(path, GetLastError());
+        return;
+    }
+    HTREEITEM parent = TreeView_GetSelection(tree);
+    // A previously expanded branch may predate the current listing.
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (attempt) populate(parent, entries, count);
+        for (HTREEITEM c = TreeView_GetChild(tree, parent); c; c = TreeView_GetNextSibling(tree, c)) {
+            WCHAR name[MAX_PATH];
+            nodeName(c, name);
+            if (!wcscmp(name, e->name)) {
+                TreeView_Expand(tree, parent, TVE_EXPAND);
+                TreeView_SelectItem(tree, c);
+                return;
+            }
+        }
+    }
+    report(path, ERROR_OUTOFMEMORY);
+}
+
+static void display(LVITEMW *item)
+{
+    if (item->iItem < 0 || item->iItem >= count) return;
+    Entry *e = &entries[item->iItem];
+    if (item->mask & LVIF_IMAGE) {
+        if (e->icon < 0) {
+            SHFILEINFOW info = {0};
+            SHGetFileInfoW(e->name, FILE_ATTRIBUTE_NORMAL, &info, sizeof info,
+                SHGFI_USEFILEATTRIBUTES | SHGFI_SYSICONINDEX | SHGFI_SMALLICON);
+            e->icon = info.iIcon;
+        }
+        item->iImage = e->icon;
+    }
+    if (!(item->mask & LVIF_TEXT)) return;
+    WCHAR buf[80] = L"";
+    const WCHAR *text = buf;
+    switch (item->iSubItem) {
+    case 0: text = e->name; break;
+    case 1: {
+        FILETIME local;
+        SYSTEMTIME t;
+        if (FileTimeToLocalFileTime(&e->modified, &local) && FileTimeToSystemTime(&local, &t))
+            swprintf(buf, ARRAYSIZE(buf), L"%04u/%02u/%02u %02u:%02u",
+                     t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute);
+        break;
+    }
+    case 2:
+        if (!e->folder) StrFormatByteSizeW(e->size, buf, ARRAYSIZE(buf));
+        break;
+    }
+    lstrcpynW(item->pszText, text, item->cchTextMax);
+}
+
+static void copyPath(const WCHAR *path)
+{
+    size_t bytes = (wcslen(path) + 1) * sizeof(WCHAR);
+    HGLOBAL data = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    void *dest = data ? GlobalLock(data) : NULL;
+    if (dest) {
+        memcpy(dest, path, bytes);
+        GlobalUnlock(data);
+        if (OpenClipboard(window)) {
+            BOOL copied = EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, data);
+            CloseClipboard();
+            if (copied) return; // The clipboard now owns data.
+        }
+    }
+    if (data) GlobalFree(data);
+    MessageBoxW(window, L"パスをクリップボードにコピーできませんでした。", L"Filer", MB_ICONWARNING);
+}
+
+static void contextMenu(HWND pane, POINT screen)
+{
+    enum { COPY_PATH = 201, PROPERTIES, TOGGLE };
+    BOOL keyboard = screen.x == -1 && screen.y == -1;
+    POINT p = screen;
+    ScreenToClient(pane, &p);
+    HTREEITEM node = NULL;
+    int row = -1;
+    RECT rect = {0};
+    WCHAR path[MAX_PATH];
+    SetFocus(pane);
+
+    if (pane == tree) {
+        if (keyboard) {
+            node = TreeView_GetSelection(tree);
+            if (node) {
+                TreeView_EnsureVisible(tree, node);
+                TreeView_GetItemRect(tree, node, &rect, TRUE);
+            }
+        } else {
+            TVHITTESTINFO hit = { .pt = p };
+            TreeView_HitTest(tree, &hit);
+            if (hit.flags & (TVHT_ONITEM | TVHT_ONITEMRIGHT | TVHT_ONITEMBUTTON))
+                node = hit.hItem;
+        }
+    } else if (keyboard) {
+        row = ListView_GetNextItem(list, -1, LVNI_FOCUSED | LVNI_SELECTED);
+        if (row < 0) row = ListView_GetNextItem(list, -1, LVNI_SELECTED);
+        if (row >= 0) {
+            ListView_EnsureVisible(list, row, FALSE);
+            ListView_GetItemRect(list, row, &rect, LVIR_BOUNDS);
+        }
+    } else {
+        LVHITTESTINFO hit = { .pt = p };
+        row = ListView_SubItemHitTest(list, &hit);
+        if (row >= 0 && !ListView_GetItemState(list, row, LVIS_SELECTED)) {
+            ListView_SetItemState(list, -1, 0, LVIS_SELECTED);
+            ListView_SetItemState(list, row, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+        }
+    }
+    if (keyboard) {
+        screen = (POINT){ max(0, rect.left) + px(12), rect.bottom ? rect.bottom : px(32) };
+        ClientToScreen(pane, &screen);
+    }
+    if (node) {
+        if (!nodePath(node, path)) { report(L"フォルダー", ERROR_FILENAME_EXCED_RANGE); return; }
+    } else if (row >= 0) {
+        if (row >= count || !join(path, current, entries[row].name)) {
+            report(current, ERROR_FILENAME_EXCED_RANGE);
+            return;
+        }
+    } else {
+        if (!current[0]) return;
+        wcscpy(path, current);
+    }
+
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    if (node || row >= 0) {
+        AppendMenuW(menu, MF_STRING, OPEN, L"開く(&O)");
+        SetMenuDefaultItem(menu, OPEN, FALSE);
+        if (node) {
+            TreeView_SelectDropTarget(tree, node);
+            BOOL expanded = TreeView_GetItemState(tree, node, TVIS_EXPANDED);
+            AppendMenuW(menu, MF_STRING, TOGGLE, expanded ? L"折りたたむ(&E)" : L"展開(&E)");
+        }
+    } else {
+        HTREEITEM selected = TreeView_GetSelection(tree);
+        BOOL canGoUp = selected && TreeView_GetParent(tree, selected);
+        AppendMenuW(menu, canGoUp ? MF_STRING : MF_GRAYED, UP, L"上の階層へ(&U)\tAlt+↑");
+        AppendMenuW(menu, MF_STRING, REFRESH, L"最新の情報に更新(&R)\tF5");
+    }
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(menu, MF_STRING, COPY_PATH, L"パスをコピー(&C)");
+    AppendMenuW(menu, MF_STRING, PROPERTIES, L"プロパティ(&P)");
+    UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                                  screen.x, screen.y, 0, window, NULL);
+    DestroyMenu(menu);
+    if (node) TreeView_SelectDropTarget(tree, NULL);
+    switch (command) {
+    case OPEN:
+        if (node) TreeView_SelectItem(tree, node);
+        else openEntry(row);
+        break;
+    case TOGGLE: TreeView_Expand(tree, node, TVE_TOGGLE); break;
+    case UP:
+    case REFRESH: SendMessageW(window, WM_COMMAND, command, 0); break;
+    case COPY_PATH: copyPath(path); break;
+    case PROPERTIES: {
+        SHELLEXECUTEINFOW info = { .cbSize = sizeof info, .hwnd = window,
+            .fMask = SEE_MASK_INVOKEIDLIST | SEE_MASK_FLAG_NO_UI,
+            .lpVerb = L"properties", .lpFile = path, .nShow = SW_SHOWNORMAL };
+        if (!ShellExecuteExW(&info)) report(path, GetLastError());
+        break;
+    }
+    }
+}
+
+static LRESULT notify(NMHDR *hdr)
+{
+    if (hdr->code == NM_RCLICK && (hdr->hwndFrom == tree || hdr->hwndFrom == list)) {
+        DWORD pos = GetMessagePos();
+        contextMenu(hdr->hwndFrom, (POINT){ GET_X_LPARAM(pos), GET_Y_LPARAM(pos) });
+        return TRUE; // Suppress the control's default WM_CONTEXTMENU.
+    }
+    if (hdr->hwndFrom == tree) {
+        NMTREEVIEWW *event = (NMTREEVIEWW *)hdr;
+        if (hdr->code == TVN_SELCHANGINGW && event->itemNew.hItem)
+            return !navigate(event->itemNew.hItem, FALSE);
+        if (hdr->code == TVN_ITEMEXPANDINGW && event->action == TVE_EXPAND)
+            return !expandNode(event->itemNew.hItem);
+    } else if (hdr->hwndFrom == list) {
+        switch (hdr->code) {
+        case LVN_GETDISPINFOW:
+            display(&((NMLVDISPINFOW *)hdr)->item);
+            break;
+        case LVN_ITEMCHANGED:
+        case LVN_ODSTATECHANGED:
+            updateStatus();
+            break;
+        case LVN_ITEMACTIVATE: {
+            int index = ((NMITEMACTIVATE *)hdr)->iItem;
+            if (index < 0) index = ListView_GetNextItem(list, -1, LVNI_FOCUSED | LVNI_SELECTED);
+            openEntry(index);
+            break;
+        }
+        }
+    }
+    return 0;
+}
+
+static void layout(void)
+{
+    RECT rc, bar;
+    GetClientRect(window, &rc);
+    SendMessageW(status, WM_SIZE, 0, 0);
+    GetWindowRect(status, &bar);
+    int height = max(0, rc.bottom - (bar.bottom - bar.top));
+    int parts[] = { max(px(120), rc.right - px(290)), -1 };
+    SendMessageW(status, SB_SETPARTS, 2, (LPARAM)parts);
+    split = max(px(130), min(split, rc.right - px(260)));
+    int left = split + px(5);
+    MoveWindow(tree, 0, 0, split, height, TRUE);
+    MoveWindow(list, left, 0, max(0, rc.right - left), height, TRUE);
+}
+
+static HMENU makeMenu(void)
+{
+    HMENU menu = CreateMenu(), file = CreatePopupMenu(), view = CreatePopupMenu();
+    AppendMenuW(file, MF_STRING, OPEN, L"開く(&O)\tEnter");
+    AppendMenuW(file, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(file, MF_STRING, QUIT, L"終了(&X)\tAlt+F4");
+    AppendMenuW(view, MF_STRING, UP, L"上の階層へ(&U)\tAlt+↑");
+    AppendMenuW(view, MF_STRING, REFRESH, L"最新の情報に更新(&R)\tF5");
+    AppendMenuW(view, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(view, MF_STRING, FOCUS_TREE, L"フォルダーツリー(&T)\tCtrl+1");
+    AppendMenuW(view, MF_STRING, FOCUS_LIST, L"ファイル一覧(&L)\tCtrl+2");
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)file, L"ファイル(&F)");
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)view, L"表示(&V)");
+    return menu;
+}
+
+static void drives(void)
+{
+    WCHAR cwd[MAX_PATH], root[] = L"A:\\";
+    DWORD len = GetCurrentDirectoryW(MAX_PATH, cwd);
+    if (!len || len >= MAX_PATH || cwd[1] != L':') wcscpy(cwd, L"C:\\");
+    DWORD mask = GetLogicalDrives();
+    HTREEITEM start = NULL;
+    for (int i = 25; i >= 0; --i) {
+        if (!(mask & (1u << i))) continue;
+        root[0] = L'A' + i;
+        SHFILEINFOW info = {0};
+        SHGetFileInfoW(root, FILE_ATTRIBUTE_DIRECTORY, &info, sizeof info,
+                       SHGFI_SYSICONINDEX | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES);
+        HTREEITEM node = addNode(TVI_ROOT, root, info.iIcon);
+        if (!_wcsnicmp(root, cwd, 3)) start = node;
+    }
+    if (!start) start = TreeView_GetRoot(tree);
+    if (start) TreeView_SelectItem(tree, start);
+}
+
+static BOOL createControls(HINSTANCE instance)
+{
+    DWORD style = WS_VISIBLE | WS_CHILD;
+    tree = CreateWindowExW(0, WC_TREEVIEWW, NULL, style | WS_TABSTOP | TVS_HASLINES |
+        TVS_LINESATROOT | TVS_HASBUTTONS | TVS_SHOWSELALWAYS, 0,0,0,0, window, (HMENU)1, instance, NULL);
+    list = CreateWindowExW(0, WC_LISTVIEWW, NULL, style | WS_TABSTOP | LVS_REPORT |
+        LVS_SHAREIMAGELISTS | LVS_OWNERDATA | LVS_SHOWSELALWAYS | LVS_NOSORTHEADER, 0,0,0,0, window, (HMENU)2, instance, NULL);
+    status = CreateWindowExW(0, STATUSCLASSNAMEW, NULL, style | SBARS_SIZEGRIP,
+        0,0,0,0, window, (HMENU)3, instance, NULL);
+    if (!tree || !list || !status) return FALSE;
+    ListView_SetExtendedListViewStyle(list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
+    WCHAR *labels[] = { L"名前", L"更新日時", L"サイズ" };
+    int widths[] = { 350, 160, 110 };
+    for (int i = 0; i < 3; ++i) {
+        LVCOLUMNW col = { .mask = LVCF_FMT | LVCF_TEXT | LVCF_WIDTH,
+            .fmt = i == 2 ? LVCFMT_RIGHT : LVCFMT_LEFT, .cx = px(widths[i]), .pszText = labels[i] };
+        ListView_InsertColumn(list, i, &col);
+    }
+    SHFILEINFOW info = {0};
+    HIMAGELIST images = (HIMAGELIST)SHGetFileInfoW(L"folder", FILE_ATTRIBUTE_DIRECTORY,
+        &info, sizeof info, SHGFI_SYSICONINDEX | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES);
+    folderIcon = info.iIcon;
+    TreeView_SetImageList(tree, images, TVSIL_NORMAL);
+    ListView_SetImageList(list, images, LVSIL_SMALL);
+    layout();
+    drives();
+    return TRUE;
+}
+
+static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg) {
+    case WM_CREATE:
+        window = hwnd;
+        return createControls(((CREATESTRUCTW *)lp)->hInstance) ? 0 : -1;
+    case WM_GETMINMAXINFO:
+        ((MINMAXINFO *)lp)->ptMinTrackSize = (POINT){px(520), px(300)};
+        return 0;
+    case WM_SIZE:
+        if (status && wp != SIZE_MINIMIZED) layout();
+        return 0;
+    case WM_SETFOCUS:
+        SetFocus(previousFocus == list ? list : tree);
+        return 0;
+    case WM_ACTIVATE:
+        if (LOWORD(wp) == WA_INACTIVE) previousFocus = GetFocus();
+        break;
+    case WM_SETCURSOR:
+        if ((HWND)wp == hwnd && LOWORD(lp) == HTCLIENT) {
+            SetCursor(LoadCursorW(NULL, IDC_SIZEWE));
+            return TRUE;
+        }
+        break;
+    case WM_LBUTTONDOWN:
+        dragging = TRUE;
+        SetCapture(hwnd);
+        return 0;
+    case WM_MOUSEMOVE:
+        if (dragging) { split = GET_X_LPARAM(lp); layout(); }
+        return 0;
+    case WM_LBUTTONUP:
+        if (dragging) ReleaseCapture();
+        return 0;
+    case WM_CAPTURECHANGED:
+        dragging = FALSE;
+        return 0;
+    case WM_CONTEXTMENU:
+        if ((HWND)wp == tree || (HWND)wp == list) {
+            contextMenu((HWND)wp, (POINT){ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) });
+            return 0;
+        }
+        break;
+    case WM_NOTIFY:
+        return notify((NMHDR *)lp);
+    case WM_INITMENU:
+        if ((HMENU)wp != GetMenu(hwnd)) break;
+        EnableMenuItem((HMENU)wp, OPEN, MF_BYCOMMAND |
+                       (ListView_GetSelectedCount(list) ? MF_ENABLED : MF_GRAYED));
+        return 0;
+    case WM_COMMAND: {
+        HTREEITEM node = TreeView_GetSelection(tree);
+        switch (LOWORD(wp)) {
+        case OPEN: openEntry(ListView_GetNextItem(list, -1, LVNI_SELECTED)); break;
+        case UP:
+            if (node && TreeView_GetParent(tree, node))
+                TreeView_SelectItem(tree, TreeView_GetParent(tree, node));
+            break;
+        case REFRESH: if (node) navigate(node, TRUE); break;
+        case FOCUS_TREE: SetFocus(tree); break;
+        case FOCUS_LIST: SetFocus(list); break;
+        case QUIT: DestroyWindow(hwnd); break;
+        }
+        return 0;
+    }
+    case WM_DESTROY:
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR cmd, int show)
+{
+    (void)prev;
+    (void)cmd;
+    HRESULT com = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    INITCOMMONCONTROLSEX controls = { sizeof controls, ICC_WIN95_CLASSES };
+    InitCommonControlsEx(&controls);
+    HDC dc = GetDC(NULL);
+    dpi = GetDeviceCaps(dc, LOGPIXELSX);
+    ReleaseDC(NULL, dc);
+    split = px(255);
+    WNDCLASSW cls = { .lpfnWndProc = proc, .hInstance = instance, .lpszClassName = L"FilerWindow",
+        .hCursor = LoadCursorW(NULL, IDC_ARROW), .hIcon = LoadIconW(NULL, IDI_APPLICATION),
+        .hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1) };
+    if (!RegisterClassW(&cls)) return 1;
+    HWND mainWindow = CreateWindowW(cls.lpszClassName, L"Filer", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+        CW_USEDEFAULT, CW_USEDEFAULT, px(1020), px(660), NULL, makeMenu(), instance, NULL);
+    if (!mainWindow) return 1;
+    ShowWindow(mainWindow, show);
+    UpdateWindow(mainWindow);
+    ACCEL keys[] = {
+        { FVIRTKEY, VK_F5, REFRESH }, { FVIRTKEY | FALT, VK_UP, UP },
+        { FVIRTKEY | FCONTROL, '1', FOCUS_TREE }, { FVIRTKEY | FCONTROL, '2', FOCUS_LIST }
+    };
+    HACCEL accel = CreateAcceleratorTableW(keys, ARRAYSIZE(keys));
+    MSG msg;
+    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        if (TranslateAcceleratorW(mainWindow, accel, &msg)) continue;
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_TAB) {
+            SetFocus(GetFocus() == tree ? list : tree);
+            continue;
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    DestroyAcceleratorTable(accel);
+    free(entries);
+    if (SUCCEEDED(com)) CoUninitialize();
+    return 0;
+}
