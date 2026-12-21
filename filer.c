@@ -16,7 +16,7 @@
 
 _Static_assert(MAX_PATH == PATH_CAPACITY, "Path buffer sizes must match");
 
-enum { OPEN = 101, UP, REFRESH, QUIT, FOCUS_TREE, FOCUS_LIST, RENAME_ITEM };
+enum { OPEN = 101, UP, REFRESH, QUIT, FOCUS_TREE, FOCUS_LIST, RENAME_ITEM, OPEN_NEW };
 enum { CMD_VIEW_DETAILS = 401, CMD_VIEW_ICONS, CMD_VIEW_LIST };
 static UINT viewMode = CMD_VIEW_DETAILS;
 static HMENU viewMenu;
@@ -237,7 +237,42 @@ static BOOL navigate(HTREEITEM node, BOOL refresh)
     return TRUE;
 }
 
-static void openEntry(int index)
+/* NULL denotes the virtual computer view. Keep the working directory unchanged. */
+static void launchFiler(const WCHAR *path)
+{
+    WCHAR exe[MAX_PATH], command[MAX_PATH * 2 + 32];
+    DWORD len = GetModuleFileNameW(NULL, exe, ARRAYSIZE(exe));
+    if (!len || len >= ARRAYSIZE(exe)) {
+        report(L"Filer", len ? ERROR_FILENAME_EXCED_RANGE : GetLastError());
+        return;
+    }
+    if (path) {
+        // A drive root ends in a backslash immediately before the closing quote.
+        const WCHAR *escape = *path && path[wcslen(path) - 1] == L'\\' ? L"\\" : L"";
+        swprintf(command, ARRAYSIZE(command), L"\"%ls\" --folder \"%ls%ls\"", exe, path, escape);
+    } else {
+        swprintf(command, ARRAYSIZE(command), L"\"%ls\" --computer", exe);
+    }
+    STARTUPINFOW startup = { .cb = sizeof startup };
+    PROCESS_INFORMATION process;
+    if (!CreateProcessW(exe, command, NULL, NULL, FALSE, 0, NULL, NULL, &startup, &process)) {
+        report(exe, GetLastError());
+        return;
+    }
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+}
+
+static void launchTreeNode(HTREEITEM node)
+{
+    WCHAR path[MAX_PATH];
+    if (!node) return;
+    if (node == computerNode) launchFiler(NULL);
+    else if (nodePath(node, path)) launchFiler(path);
+    else report(L"フォルダー", ERROR_FILENAME_EXCED_RANGE);
+}
+
+static void openEntry(int index, BOOL separate)
 {
     if (index < 0 || index >= count) return;
     Entry *e = &entries[index];
@@ -248,6 +283,10 @@ static void openEntry(int index)
             .fMask = SEE_MASK_FLAG_NO_UI, .lpFile = path, .lpDirectory = current,
             .nShow = SW_SHOWNORMAL };
         if (!ShellExecuteExW(&info)) report(path, GetLastError());
+        return;
+    }
+    if (separate) {
+        launchFiler(path);
         return;
     }
     HTREEITEM parent = TreeView_GetSelection(tree);
@@ -504,6 +543,13 @@ static void changeView(UINT mode)
     InvalidateRect(list, NULL, TRUE);
 }
 
+static int listRowAt(POINT point)
+{
+    LVHITTESTINFO hit = { .pt = point };
+    return viewMode == CMD_VIEW_DETAILS ? ListView_SubItemHitTest(list, &hit)
+                                        : ListView_HitTest(list, &hit);
+}
+
 static void contextMenu(HWND pane, POINT screen)
 {
     enum { COPY_PATH = 201, PROPERTIES, TOGGLE };
@@ -537,9 +583,7 @@ static void contextMenu(HWND pane, POINT screen)
             ListView_GetItemRect(list, row, &rect, LVIR_BOUNDS);
         }
     } else {
-        LVHITTESTINFO hit = { .pt = p };
-        row = viewMode == CMD_VIEW_DETAILS ? ListView_SubItemHitTest(list, &hit)
-                                       : ListView_HitTest(list, &hit);
+        row = listRowAt(p);
         if (row >= 0 && !ListView_GetItemState(list, row, LVIS_SELECTED)) {
             ListView_SetItemState(list, -1, 0, LVIS_SELECTED);
             ListView_SetItemState(list, row, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
@@ -567,6 +611,8 @@ static void contextMenu(HWND pane, POINT screen)
     if (node || row >= 0) {
         AppendMenuW(menu, MF_STRING, OPEN, L"開く(&O)");
         SetMenuDefaultItem(menu, OPEN, FALSE);
+        if (node || entries[row].folder)
+            AppendMenuW(menu, MF_STRING, OPEN_NEW, L"新しいウィンドウで開く(&N)\tCtrl+Enter");
         AppendMenuW(menu, canRename(pane, node) ? MF_STRING : MF_GRAYED,
                     RENAME_ITEM, L"名前の変更(&M)\tF2");
         if (node) {
@@ -599,9 +645,13 @@ static void contextMenu(HWND pane, POINT screen)
     if (node) TreeView_SelectDropTarget(tree, NULL);
     switch (command) {
     case OPEN:
-        if (node) TreeView_SelectItem(tree, node);
-        else openEntry(row);
+    case OPEN_NEW: {
+        BOOL separate = command == OPEN_NEW || (GetKeyState(VK_CONTROL) & 0x8000);
+        if (!node) openEntry(row, separate);
+        else if (separate) launchTreeNode(node);
+        else TreeView_SelectItem(tree, node);
         break;
+    }
     case RENAME_ITEM: beginRename(pane, node); break;
     case TOGGLE: TreeView_Expand(tree, node, TVE_TOGGLE); break;
     case CMD_VIEW_DETAILS: case CMD_VIEW_ICONS: case CMD_VIEW_LIST:
@@ -656,7 +706,7 @@ static LRESULT notify(NMHDR *hdr)
         case LVN_ITEMACTIVATE: {
             int index = ((NMITEMACTIVATE *)hdr)->iItem;
             if (index < 0) index = ListView_GetNextItem(list, -1, LVNI_FOCUSED | LVNI_SELECTED);
-            openEntry(index);
+            openEntry(index, GetKeyState(VK_CONTROL) & 0x8000);
             break;
         }
         }
@@ -703,6 +753,56 @@ static HMENU makeMenu(void)
     return menu;
 }
 
+/* Resolve the requested folder through the tree without selecting intermediate rows. */
+static HTREEITEM startupFolder(const WCHAR *path)
+{
+    HTREEITEM node = computerNode;
+    const WCHAR *part = path;
+    size_t desktopLen = wcslen(desktopPath);
+    if (desktopNode && desktopLen && !_wcsnicmp(path, desktopPath, desktopLen) &&
+        (!path[desktopLen] || path[desktopLen] == L'\\' || desktopPath[desktopLen - 1] == L'\\')) {
+        node = desktopNode;
+        part += desktopLen;
+        if (*part == L'\\') ++part;
+    }
+    while (*part) {
+        const WCHAR *end = wcschr(part, L'\\');
+        size_t n = end ? (size_t)(end - part) : wcslen(part);
+        if (node == computerNode && end) ++n; // Drive labels include the backslash.
+        TreeView_Expand(tree, node, TVE_EXPAND);
+        HTREEITEM match = NULL;
+        for (HTREEITEM c = TreeView_GetChild(tree, node); c; c = TreeView_GetNextSibling(tree, c)) {
+            WCHAR name[MAX_PATH];
+            nodeName(c, name);
+            if (wcslen(name) != n || _wcsnicmp(name, part, n)) continue;
+            match = c;
+            if (!wcsncmp(name, part, n)) break;
+        }
+        if (!match) return NULL;
+        node = match;
+        if (!end) break;
+        part = end + 1;
+    }
+    return node;
+}
+
+static HTREEITEM requestedNode(void)
+{
+    int argc;
+    WCHAR **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!argv) return NULL;
+    HTREEITEM node = NULL;
+    if (argc == 2 && !wcscmp(argv[1], L"--computer")) node = computerNode;
+    if (argc == 3 && !wcscmp(argv[1], L"--folder")) {
+        WCHAR path[MAX_PATH];
+        DWORD len = GetFullPathNameW(argv[2], MAX_PATH, path, NULL);
+        if (len && len < MAX_PATH) node = startupFolder(path);
+        if (!node) report(argv[2], ERROR_PATH_NOT_FOUND);
+    }
+    LocalFree(argv);
+    return node;
+}
+
 static void loadTreeRoots(void)
 {
     WCHAR cwd[MAX_PATH];
@@ -738,7 +838,9 @@ static void loadTreeRoots(void)
         if (!start) start = desktopNode;
     }
     if (!start) start = computerNode;
-    if (start) TreeView_SelectItem(tree, start);
+    HTREEITEM requested = requestedNode();
+    if (requested) TreeView_SelectItem(tree, requested);
+    if (start && !TreeView_GetSelection(tree)) TreeView_SelectItem(tree, start);
 }
 
 static BOOL createControls(HINSTANCE instance)
@@ -847,7 +949,17 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             editFiles(LOWORD(wp));
             break;
         case RENAME_ITEM: beginRename(GetFocus(), node); break;
-        case OPEN: openEntry(ListView_GetNextItem(list, -1, LVNI_SELECTED)); break;
+        case OPEN:
+        case OPEN_NEW: {
+            BOOL separate = LOWORD(wp) == OPEN_NEW || (GetKeyState(VK_CONTROL) & 0x8000);
+            if (GetFocus() == tree && separate) launchTreeNode(node);
+            else {
+                int row = ListView_GetNextItem(list, -1, LVNI_FOCUSED | LVNI_SELECTED);
+                if (row < 0) row = ListView_GetNextItem(list, -1, LVNI_SELECTED);
+                openEntry(row, separate);
+            }
+            break;
+        }
         case UP:
             if (node && TreeView_GetParent(tree, node))
                 TreeView_SelectItem(tree, TreeView_GetParent(tree, node));
@@ -891,6 +1003,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR cmd, int show)
     ShowWindow(mainWindow, show);
     UpdateWindow(mainWindow);
     ACCEL keys[] = {
+        { FVIRTKEY | FCONTROL, VK_RETURN, OPEN_NEW },
         { FVIRTKEY, VK_F2, RENAME_ITEM },
         { FVIRTKEY | FCONTROL, 'C', FILE_COPY }, { FVIRTKEY | FCONTROL, 'X', FILE_CUT },
         { FVIRTKEY | FCONTROL, 'V', FILE_PASTE },
@@ -901,6 +1014,22 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR cmd, int show)
     HACCEL accel = CreateAcceleratorTableW(keys, ARRAYSIZE(keys));
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        if (msg.hwnd == list && msg.message == WM_LBUTTONDBLCLK && (msg.wParam & MK_CONTROL)) {
+            int row = listRowAt((POINT){ GET_X_LPARAM(msg.lParam), GET_Y_LPARAM(msg.lParam) });
+            if (row >= 0 && row < count && entries[row].folder) {
+                openEntry(row, TRUE);
+                continue;
+            }
+        }
+        if (msg.hwnd == tree && (msg.message == WM_LBUTTONDOWN || msg.message == WM_LBUTTONDBLCLK)
+            && (msg.wParam & MK_CONTROL)) {
+            TVHITTESTINFO hit = { .pt = { GET_X_LPARAM(msg.lParam), GET_Y_LPARAM(msg.lParam) } };
+            TreeView_HitTest(tree, &hit);
+            if (hit.hItem && (hit.flags & TVHT_ONITEM)) {
+                if (msg.message == WM_LBUTTONDOWN) launchTreeNode(hit.hItem);
+                continue;
+            }
+        }
         // Leave Ctrl+C/X/V and Delete to the inline text editor.
         BOOL paneKey = msg.hwnd == tree || msg.hwnd == list || msg.hwnd == mainWindow;
         if (paneKey && TranslateAcceleratorW(mainWindow, accel, &msg)) continue;
