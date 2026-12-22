@@ -8,6 +8,7 @@
 #include <shlwapi.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <wctype.h>
 #include <stdlib.h>
 #include <limits.h>
 #include "resource.h"
@@ -32,7 +33,17 @@ typedef struct {
 
 static HWND window, tree, list, status;
 static HWND previousFocus;
+// The tree uses the original name order. Only the file view reorders rows.
+typedef struct {
+    Entry *entry;
+    const WCHAR *type;
+    UINT state;
+} Row;
+enum { COL_NAME, COL_MODIFIED, COL_TYPE, COL_SIZE, COL_COUNT };
+static int sortColumn = COL_NAME;
+static BOOL descending;
 static Entry *entries;
+static Row *rows;
 static int count, folders, folderIcon, split, dpi;
 static WCHAR current[MAX_PATH];
 static History history;
@@ -172,7 +183,7 @@ static bool nextSelected(int *row, SelectedItem *item)
 {
     *row = ListView_GetNextItem(list, *row, LVNI_SELECTED);
     if (*row < 0 || *row >= count) return false;
-    const Entry *e = &entries[*row];
+    const Entry *e = rows[*row].entry;
     *item = (SelectedItem){ e->name, e->size, e->folder };
     return true;
 }
@@ -225,6 +236,126 @@ static void clearClickSelection(void)
     clickRows = NULL;
 }
 
+/* Share shell type labels across files with the same extension in this directory. */
+typedef struct FileType {
+    struct FileType *next;
+    WCHAR label[80];
+    WCHAR extension[];
+} FileType;
+static FileType *typeCache[127];
+
+static void clearTypes(void)
+{
+    for (size_t i = 0; i < ARRAYSIZE(typeCache); ++i) {
+        FileType *type = typeCache[i];
+        while (type) {
+            FileType *next = type->next;
+            free(type);
+            type = next;
+        }
+        typeCache[i] = NULL;
+    }
+}
+
+static const WCHAR *fileType(const Entry *entry)
+{
+    if (entry->folder) return entry->name[1] == L':' ? L"ドライブ" : L"フォルダー";
+    const WCHAR *ext = PathFindExtensionW(entry->name);
+    if (!*ext) return L"ファイル";
+    unsigned hash = 0;
+    for (const WCHAR *p = ext; *p; ++p) hash = 31 * hash + towlower(*p);
+    FileType **bucket = &typeCache[hash % ARRAYSIZE(typeCache)];
+    for (FileType *type = *bucket; type; type = type->next)
+        if (!_wcsicmp(type->extension, ext)) return type->label;
+
+    FileType *type = malloc(sizeof *type + (wcslen(ext) + 1) * sizeof(WCHAR));
+    if (!type) return L"ファイル";
+    wcscpy(type->extension, ext);
+    SHFILEINFOW info = {0};
+    SHGetFileInfoW(entry->name, FILE_ATTRIBUTE_NORMAL, &info, sizeof info,
+                   SHGFI_USEFILEATTRIBUTES | SHGFI_TYPENAME);
+    if (info.szTypeName[0])
+        wcscpy(type->label, info.szTypeName);
+    else
+        swprintf(type->label, ARRAYSIZE(type->label), L"%.70ls ファイル", ext + 1);
+    type->next = *bucket;
+    *bucket = type;
+    return type->label;
+}
+
+static int compareRows(const void *a, const void *b)
+{
+    const Row *left = a, *right = b;
+    const Entry *x = left->entry, *y = right->entry;
+    if (x->folder != y->folder) return y->folder - x->folder;
+
+    int order = 0;
+    if (sortColumn == COL_MODIFIED)
+        order = CompareFileTime(&x->modified, &y->modified);
+    else if (sortColumn == COL_TYPE && left->type != right->type)
+        order = StrCmpLogicalW(left->type, right->type);
+    else if (sortColumn == COL_SIZE && !x->folder)
+        order = (x->size > y->size) - (x->size < y->size);
+
+    // Both pointers refer to the same array, already in natural name order.
+    if (!order) order = (x > y) - (x < y);
+    return descending ? -order : order;
+}
+
+static void orderRows(void)
+{
+    if (sortColumn == COL_TYPE) {
+        for (int i = 0; i < count; ++i)
+            if (!rows[i].type) rows[i].type = fileType(rows[i].entry);
+    }
+    qsort(rows, count, sizeof *rows, compareRows);
+}
+
+static void updateSortArrow(void)
+{
+    HWND header = ListView_GetHeader(list);
+    for (int i = 0; i < COL_COUNT; ++i) {
+        HDITEMW item = { .mask = HDI_FORMAT };
+        if (!Header_GetItem(header, i, &item)) continue;
+        item.fmt &= ~(HDF_SORTUP | HDF_SORTDOWN);
+        if (i == sortColumn) item.fmt |= descending ? HDF_SORTDOWN : HDF_SORTUP;
+        Header_SetItem(header, i, &item);
+    }
+}
+
+static void sortByColumn(int column)
+{
+    if (column < 0 || column >= COL_COUNT) return;
+    descending = column == sortColumn && !descending;
+    sortColumn = column;
+    clearClickSelection();
+    if (count > 1) {
+        // The virtual list stores selection by index. Carry it along with each row.
+        int focus = ListView_GetNextItem(list, -1, LVNI_FOCUSED);
+        int mark = ListView_GetSelectionMark(list);
+        Entry *anchor = mark >= 0 && mark < count ? rows[mark].entry : NULL;
+        for (int i = 0; i < count; ++i) rows[i].state = i == focus ? LVIS_FOCUSED : 0;
+        int row = -1;
+        while ((row = ListView_GetNextItem(list, row, LVNI_SELECTED)) >= 0 && row < count)
+            rows[row].state |= LVIS_SELECTED;
+
+        SendMessageW(list, WM_SETREDRAW, FALSE, 0);
+        ListView_SetItemState(list, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+        orderRows();
+        int visible = -1;
+        for (int i = 0; i < count; ++i) {
+            if (rows[i].entry == anchor) ListView_SetSelectionMark(list, i);
+            if (!rows[i].state) continue;
+            ListView_SetItemState(list, i, rows[i].state, LVIS_SELECTED | LVIS_FOCUSED);
+            if (visible < 0 || (rows[i].state & LVIS_FOCUSED)) visible = i;
+        }
+        if (visible >= 0) ListView_EnsureVisible(list, visible, FALSE);
+        SendMessageW(list, WM_SETREDRAW, TRUE, 0);
+        InvalidateRect(list, NULL, TRUE);
+    }
+    updateSortArrow();
+}
+
 static void updateTitle(const WCHAR *name)
 {
     WCHAR title[MAX_PATH + ARRAYSIZE(L" - filer")];
@@ -248,11 +379,22 @@ static BOOL navigate(HTREEITEM node, BOOL refresh)
     int n;
     DWORD err = computer ? scanDrives(&items, &n) : scan(path, FALSE, &items, &n);
     if (err) { report(computer ? computerLabel : path, err); return FALSE; }
+    Row *newRows = n ? calloc(n, sizeof *newRows) : NULL;
+    if (n && !newRows) {
+        free(items);
+        report(computer ? computerLabel : path, ERROR_OUTOFMEMORY);
+        return FALSE;
+    }
+    for (int i = 0; i < n; ++i) newRows[i].entry = &items[i];
     clearClickSelection();
     ListView_SetItemCount(list, 0);
+    clearTypes();
+    free(rows);
+    rows = newRows;
     free(entries);
     entries = items;
     count = n;
+    if (n > 1 && (sortColumn != COL_NAME || descending)) orderRows();
     folders = 0;
     while (folders < n && entries[folders].folder) ++folders;
     wcscpy(current, path);
@@ -308,7 +450,7 @@ static void launchTreeNode(HTREEITEM node)
 static void openEntry(int index, bool separate)
 {
     if (index < 0 || index >= count) return;
-    Entry *e = &entries[index];
+    Entry *e = rows[index].entry;
     WCHAR path[MAX_PATH];
     if (!joinPath(path, current, e->name)) { report(current, ERROR_FILENAME_EXCED_RANGE); return; }
     if (!e->folder) {
@@ -349,18 +491,18 @@ static bool confirmOpen(int n)
 
 static int *selectedRows(int n)
 {
-    int *rows = calloc(n, sizeof *rows);
-    if (!rows) return NULL;
+    int *indices = calloc(n, sizeof *indices);
+    if (!indices) return NULL;
     int row = -1;
     for (int i = 0; i < n; ++i) {
         row = ListView_GetNextItem(list, row, LVNI_SELECTED);
         if (row < 0 || row >= count) {
-            free(rows);
+            free(indices);
             return NULL;
         }
-        rows[i] = row;
+        indices[i] = row;
     }
-    return rows;
+    return indices;
 }
 
 static void openSelection(int index, bool separate)
@@ -370,16 +512,16 @@ static void openSelection(int index, bool separate)
         openEntry(index, separate);
         return;
     }
-    int *rows = selectedRows(n);
-    if (!rows) { report(current, ERROR_OUTOFMEMORY); return; }
-    openRows(rows, n, separate, confirmOpen, openEntry);
-    free(rows);
+    int *indices = selectedRows(n);
+    if (!indices) { report(current, ERROR_OUTOFMEMORY); return; }
+    openRows(indices, n, separate, confirmOpen, openEntry);
+    free(indices);
 }
 
 static void display(LVITEMW *item)
 {
     if (item->iItem < 0 || item->iItem >= count) return;
-    Entry *e = &entries[item->iItem];
+    Entry *e = rows[item->iItem].entry;
     if (item->mask & LVIF_IMAGE) {
         if (e->icon < 0) {
             SHFILEINFOW info = {0};
@@ -393,8 +535,8 @@ static void display(LVITEMW *item)
     WCHAR buf[80] = L"";
     const WCHAR *text = buf;
     switch (item->iSubItem) {
-    case 0: text = e->name; break;
-    case 1: {
+    case COL_NAME: text = e->name; break;
+    case COL_MODIFIED: {
         if (!current[0]) break;
         FILETIME local;
         SYSTEMTIME t;
@@ -403,7 +545,11 @@ static void display(LVITEMW *item)
                      t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute);
         break;
     }
-    case 2:
+    case COL_TYPE:
+        if (!rows[item->iItem].type) rows[item->iItem].type = fileType(e);
+        text = rows[item->iItem].type;
+        break;
+    case COL_SIZE:
         if (!e->folder) StrFormatByteSizeW(e->size, buf, ARRAYSIZE(buf));
         break;
     }
@@ -524,8 +670,8 @@ static void beginRename(HWND pane, HTREEITEM node)
         if (row < 0 || row >= count) return;
         ListView_EnsureVisible(list, row, FALSE);
         HWND edit = ListView_EditLabel(list, row);
-        if (edit && !entries[row].folder) {
-            const WCHAR *name = entries[row].name;
+        if (edit && !rows[row].entry->folder) {
+            const WCHAR *name = rows[row].entry->name;
             const WCHAR *dot = wcsrchr(name, L'.');
             if (dot && dot != name) SendMessageW(edit, EM_SETSEL, 0, dot - name);
         }
@@ -570,8 +716,8 @@ static BOOL finishListRename(const LVITEMW *item)
 {
     int row = item->iItem;
     if (!current[0] || row < 0 || row >= count || !item->pszText) return FALSE;
-    if (!renameItem(current, entries[row].name, item->pszText)) return FALSE;
-    wcscpy(entries[row].name, item->pszText);
+    if (!renameItem(current, rows[row].entry->name, item->pszText)) return FALSE;
+    wcscpy(rows[row].entry->name, item->pszText);
     // Rebuild the virtual list only after the label editor has closed.
     wcscpy(renamedFolder, current);
     wcscpy(renamedName, item->pszText);
@@ -584,7 +730,7 @@ static void reselectRenamed(void)
     HTREEITEM node = TreeView_GetSelection(tree);
     if (!node || wcscmp(current, renamedFolder) || !navigate(node, TRUE)) return;
     for (int i = 0; i < count; ++i) {
-        if (wcscmp(entries[i].name, renamedName)) continue;
+        if (wcscmp(rows[i].entry->name, renamedName)) continue;
         ListView_SetItemState(list, i, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
         ListView_SetSelectionMark(list, i);
         ListView_EnsureVisible(list, i, FALSE);
@@ -613,6 +759,7 @@ static void changeView(UINT mode)
     if (mode == CMD_VIEW_LIST) ListView_SetColumnWidth(list, 0, px(190));
     if (mode == CMD_VIEW_ICONS) ListView_SetIconSpacing(list, px(108), px(86));
     viewMode = mode;
+    if (mode == CMD_VIEW_DETAILS) updateSortArrow();
     CheckMenuRadioItem(viewMenu, CMD_VIEW_DETAILS, CMD_VIEW_LIST, mode, MF_BYCOMMAND);
     if (anchor >= 0) ListView_EnsureVisible(list, anchor, FALSE);
     InvalidateRect(list, NULL, TRUE);
@@ -641,10 +788,10 @@ static BOOL handleListClick(const MSG *msg)
     }
     BOOL separate = (msg->wParam & MK_CONTROL) != 0;
     if (clickRows && row == clickRow) {
-        int *rows = clickRows;
+        int *indices = clickRows;
         clickRows = NULL;
-        openRows(rows, clickCount, separate, confirmOpen, openEntry);
-        free(rows);
+        openRows(indices, clickCount, separate, confirmOpen, openEntry);
+        free(indices);
         return TRUE;
     }
     clearClickSelection();
@@ -710,7 +857,7 @@ static void contextMenu(HWND pane, POINT screen)
     } else if (node) {
         if (!nodePath(node, path)) { report(L"フォルダー", ERROR_FILENAME_EXCED_RANGE); return; }
     } else if (row >= 0) {
-        if (row >= count || !joinPath(path, current, entries[row].name)) {
+        if (row >= count || !joinPath(path, current, rows[row].entry->name)) {
             report(current, ERROR_FILENAME_EXCED_RANGE);
             return;
         }
@@ -721,7 +868,7 @@ static void contextMenu(HWND pane, POINT screen)
     // Use the same target for menu visibility, availability and execution.
     const WCHAR *destination = NULL;
     if (path[0]) {
-        if (node || (row >= 0 && entries[row].folder)) destination = path;
+        if (node || (row >= 0 && rows[row].entry->folder)) destination = path;
         else if (pane == list && row < 0) destination = current;
     }
 
@@ -730,7 +877,7 @@ static void contextMenu(HWND pane, POINT screen)
     if (node || row >= 0) {
         AppendMenuW(menu, MF_STRING, OPEN, L"開く(&O)");
         SetMenuDefaultItem(menu, OPEN, FALSE);
-        if (node || entries[row].folder)
+        if (node || rows[row].entry->folder)
             AppendMenuW(menu, MF_STRING, OPEN_NEW, L"新しいウィンドウで開く(&N)\tCtrl+Enter");
         if (node) {
             AppendMenuW(menu, canRename(pane, node) ? MF_STRING : MF_GRAYED,
@@ -797,7 +944,7 @@ static void contextMenu(HWND pane, POINT screen)
 
 static const WCHAR *entryName(int row)
 {
-    return entries[row].name;
+    return rows[row].entry->name;
 }
 
 static LRESULT notify(NMHDR *hdr)
@@ -819,6 +966,9 @@ static LRESULT notify(NMHDR *hdr)
             return !expandNode(event->itemNew.hItem);
     } else if (hdr->hwndFrom == list) {
         switch (hdr->code) {
+        case LVN_COLUMNCLICK:
+            sortByColumn(((NMLISTVIEW *)hdr)->iSubItem);
+            break;
         case LVN_ODFINDITEMW: {
             // The list control handles the typing interval, focus and scrolling.
             const NMLVFINDITEMW *find = (const NMLVFINDITEMW *)hdr;
@@ -998,18 +1148,19 @@ static BOOL createControls(HINSTANCE instance)
     tree = CreateWindowExW(0, WC_TREEVIEWW, NULL, style | WS_TABSTOP | TVS_HASLINES |
         TVS_EDITLABELS | TVS_LINESATROOT | TVS_HASBUTTONS | TVS_SHOWSELALWAYS, 0,0,0,0, window, (HMENU)1, instance, NULL);
     list = CreateWindowExW(0, WC_LISTVIEWW, NULL, style | WS_TABSTOP | LVS_REPORT | LVS_AUTOARRANGE |
-        LVS_EDITLABELS | LVS_SHAREIMAGELISTS | LVS_OWNERDATA | LVS_SHOWSELALWAYS | LVS_NOSORTHEADER, 0,0,0,0, window, (HMENU)2, instance, NULL);
+        LVS_EDITLABELS | LVS_SHAREIMAGELISTS | LVS_OWNERDATA | LVS_SHOWSELALWAYS, 0,0,0,0, window, (HMENU)2, instance, NULL);
     status = CreateWindowExW(0, STATUSCLASSNAMEW, NULL, style | SBARS_SIZEGRIP,
         0,0,0,0, window, (HMENU)3, instance, NULL);
     if (!tree || !list || !status) return FALSE;
     ListView_SetExtendedListViewStyle(list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
-    WCHAR *labels[] = { L"名前", L"更新日時", L"サイズ" };
-    int widths[] = { 350, 160, 110 };
-    for (int i = 0; i < 3; ++i) {
+    WCHAR *labels[] = { L"名前", L"更新日時", L"種類", L"サイズ" };
+    int widths[] = { 290, 155, 165, 100 };
+    for (int i = 0; i < COL_COUNT; ++i) {
         LVCOLUMNW col = { .mask = LVCF_FMT | LVCF_TEXT | LVCF_WIDTH,
-            .fmt = i == 2 ? LVCFMT_RIGHT : LVCFMT_LEFT, .cx = px(widths[i]), .pszText = labels[i] };
+            .fmt = i == COL_SIZE ? LVCFMT_RIGHT : LVCFMT_LEFT, .cx = px(widths[i]), .pszText = labels[i] };
         ListView_InsertColumn(list, i, &col);
     }
+    updateSortArrow();
     SHFILEINFOW info = {0};
     HIMAGELIST images = (HIMAGELIST)SHGetFileInfoW(L"folder", FILE_ATTRIBUTE_DIRECTORY,
         &info, sizeof info, SHGFI_SYSICONINDEX | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES);
@@ -1189,6 +1340,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR cmd, int show)
     }
     clearClickSelection();
     DestroyAcceleratorTable(accel);
+    clearTypes();
+    free(rows);
     free(entries);
     OleUninitialize();
     return 0;
