@@ -1,6 +1,6 @@
 # Filer
 
-Windows x64 用のファイル管理アプリです。Windows 上で `build/Filer.exe` を直接起動します。起動時には作業ディレクトリがあるドライブのルートを表示します。
+Windows x64 用のファイル管理アプリです。Windows 上で `build/filer.exe` を直接起動します。起動時には作業ディレクトリがあるドライブのルートを表示します。
 
 「マイコンピュータ」の下に各ドライブが並びます。起動時は展開済みです。「マイコンピュータ」を選ぶと右側にもドライブ一覧が表示され、ダブルクリックまたは Enter で開けます。ドライブのルートから Alt + ↑ で一覧に戻れます。
 
@@ -67,7 +67,7 @@ Windows x64 用のファイル管理アプリです。Windows 上で `build/File
 
 ## ビルド
 
-Linux で GNU Make と MinGW-w64 の x86_64 用 GCC、windres を用意して、プロジェクトのルートで `make` を実行します。出力先は `build/Filer.exe` です。
+Linux で GNU Make と MinGW-w64 の x86_64 用 GCC、windres を用意して、プロジェクトのルートで `make` を実行します。出力先は `build/filer.exe` です。
 
 ## ユニットテスト
 

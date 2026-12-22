@@ -46,7 +46,7 @@ static void report(const WCHAR *path, DWORD code)
     FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
                    NULL, code, 0, reason, ARRAYSIZE(reason), NULL);
     swprintf(msg, ARRAYSIZE(msg), L"%ls\n\n%ls (%lu)", path, reason, code);
-    MessageBoxW(window, msg, L"Filer", MB_OK | MB_ICONWARNING);
+    MessageBoxW(window, msg, L"filer", MB_OK | MB_ICONWARNING);
 }
 
 static int compare(const void *a, const void *b)
@@ -222,6 +222,13 @@ static void clearClickSelection(void)
     clickRows = NULL;
 }
 
+static void updateTitle(const WCHAR *name)
+{
+    WCHAR title[MAX_PATH + ARRAYSIZE(L" - filer")];
+    swprintf(title, ARRAYSIZE(title), L"%ls - filer", name);
+    SetWindowTextW(window, title);
+}
+
 static BOOL navigate(HTREEITEM node, BOOL refresh)
 {
     // An empty current path denotes the virtual drive list.
@@ -240,6 +247,9 @@ static BOOL navigate(HTREEITEM node, BOOL refresh)
     folders = 0;
     while (folders < n && entries[folders].folder) ++folders;
     wcscpy(current, path);
+    WCHAR name[MAX_PATH];
+    nodeName(node, name);
+    updateTitle(name);
     if (refresh) populate(node, entries, count);
     ListView_SetItemCount(list, count);
     if (count) ListView_EnsureVisible(list, 0, FALSE);
@@ -253,7 +263,7 @@ static void launchFiler(const WCHAR *path)
     WCHAR exe[MAX_PATH], command[MAX_PATH * 2 + 32];
     DWORD len = GetModuleFileNameW(NULL, exe, ARRAYSIZE(exe));
     if (!len || len >= ARRAYSIZE(exe)) {
-        report(L"Filer", len ? ERROR_FILENAME_EXCED_RANGE : GetLastError());
+        report(L"filer", len ? ERROR_FILENAME_EXCED_RANGE : GetLastError());
         return;
     }
     if (path) {
@@ -402,7 +412,7 @@ static void copyPath(const WCHAR *path)
         }
     }
     if (data) GlobalFree(data);
-    MessageBoxW(window, L"パスをクリップボードにコピーできませんでした。", L"Filer", MB_ICONWARNING);
+    MessageBoxW(window, L"パスをクリップボードにコピーできませんでした。", L"filer", MB_ICONWARNING);
 }
 
 static BOOL canPaste(void)
@@ -534,6 +544,7 @@ static BOOL finishTreeRename(const TVITEMW *item)
     nodeName(item->hItem, oldName);
     if (!nodePath(parent, base) || !renameItem(base, oldName, item->pszText)) return FALSE;
     joinPath(current, base, item->pszText);
+    updateTitle(item->pszText);
     updateStatus();
     return TRUE;
 }
@@ -1069,7 +1080,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR cmd, int show)
                               GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED),
         .hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1) };
     if (!RegisterClassExW(&cls)) return 1;
-    HWND mainWindow = CreateWindowW(cls.lpszClassName, L"Filer", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+    HWND mainWindow = CreateWindowW(cls.lpszClassName, L"filer", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         CW_USEDEFAULT, CW_USEDEFAULT, px(1020), px(660), NULL, makeMenu(), instance, NULL);
     if (!mainWindow) return 1;
     ShowWindow(mainWindow, show);

@@ -2,7 +2,7 @@ CROSS ?= x86_64-w64-mingw32-
 CC = $(CROSS)gcc
 RC = $(CROSS)windres
 
-build/Filer.exe: filer.c selection.c selection.h fileops.c fileops.h resource.h build/resources.o
+build/filer.exe: filer.c selection.c selection.h fileops.c fileops.h resource.h build/resources.o
 	$(CC) -std=c11 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -Wall -Wextra -Wpedantic -municode -mwindows -s $(filter %.c %.o,$^) -o $@ -lcomctl32 -lshell32 -lshlwapi -lgdi32 -lole32 -luuid
 
 build/resources.o: filer.rc filer.manifest resource.h filer.ico
@@ -11,7 +11,7 @@ build/resources.o: filer.rc filer.manifest resource.h filer.ico
 
 .PHONY: clean test test-windows test-wine
 clean:
-	$(RM) build/Filer.exe build/resources.o build/test-selection build/test-selection.exe
+	$(RM) build/filer.exe build/resources.o build/test-selection build/test-selection.exe
 
 HOSTCC ?= cc
 TEST_FLAGS = -std=c11 -Wall -Wextra -Wpedantic -Werror -I.
