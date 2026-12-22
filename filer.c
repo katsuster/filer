@@ -428,22 +428,24 @@ static void copyPath(const WCHAR *path)
     MessageBoxW(window, L"パスをクリップボードにコピーできませんでした。", L"filer", MB_ICONWARNING);
 }
 
-static BOOL canPaste(void)
+static BOOL canPaste(const WCHAR *destination)
 {
-    return current[0] && IsClipboardFormatAvailable(CF_HDROP);
+    return destination && destination[0] && IsClipboardFormatAvailable(CF_HDROP);
 }
 
-static void addEditItems(HMENU menu, BOOL selection)
+static void addEditItems(HMENU menu, BOOL selection, const WCHAR *destination)
 {
     if (selection) {
-        AppendMenuW(menu, MF_STRING, FILE_COPY, L"コピー(&C)\tCtrl+C");
         AppendMenuW(menu, MF_STRING, FILE_CUT, L"切り取り(&X)\tCtrl+X");
+        AppendMenuW(menu, MF_STRING, FILE_COPY, L"コピー(&C)\tCtrl+C");
     }
-    AppendMenuW(menu, canPaste() ? MF_STRING : MF_GRAYED, FILE_PASTE, L"貼り付け(&V)\tCtrl+V");
+    if (destination) {
+        AppendMenuW(menu, canPaste(destination) ? MF_STRING : MF_GRAYED, FILE_PASTE,
+                    destination == current ? L"貼り付け(&V)\tCtrl+V" : L"貼り付け(&V)");
+    }
     if (selection) {
-        AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
-        AppendMenuW(menu, MF_STRING, FILE_RECYCLE, L"ごみ箱に移動(&D)\tDel");
-        AppendMenuW(menu, MF_STRING, FILE_ERASE, L"完全に削除(&K)...\tShift+Del");
+        AppendMenuW(menu, MF_STRING, CMD_DELETE, L"削除(&D)\tDel");
+        AppendMenuW(menu, MF_STRING, RENAME_ITEM, L"名前の変更(&M)\tF2");
     }
 }
 
@@ -461,14 +463,16 @@ static BOOL confirmDelete(const WCHAR *paths, int n, BOOL recycle)
                        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
 }
 
-static void editFiles(UINT command)
+static void editFiles(UINT command, const WCHAR *destination)
 {
-    if (!current[0]) return;
+    // Capture Shift before confirmation so the prompt and operation always agree.
+    const BOOL recycle = !(GetKeyState(VK_SHIFT) & 0x8000);
     HRESULT hr;
     if (command == FILE_PASTE) {
-        if (!canPaste()) return;
-        hr = pasteFiles(window, current);
+        if (!canPaste(destination)) return;
+        hr = pasteFiles(window, destination);
     } else {
+        if (!current[0]) return;
         int n = ListView_GetSelectedCount(list);
         if (!n || GetFocus() != list) return;
         size_t capacity = (size_t)n * MAX_PATH + 1;
@@ -482,12 +486,11 @@ static void editFiles(UINT command)
         }
         if (command == FILE_COPY || command == FILE_CUT) {
             hr = putFiles(window, paths, chars, command == FILE_CUT);
+        } else if (command == CMD_DELETE && confirmDelete(paths, n, recycle)) {
+            hr = deleteFiles(window, paths, recycle);
         } else {
-            if (!confirmDelete(paths, n, command == FILE_RECYCLE)) {
-                free(paths);
-                return;
-            }
-            hr = deleteFiles(window, paths, command == FILE_RECYCLE);
+            free(paths);
+            return;
         }
         free(paths);
     }
@@ -715,6 +718,13 @@ static void contextMenu(HWND pane, POINT screen)
         wcscpy(path, current);
     }
 
+    // Use the same target for menu visibility, availability and execution.
+    const WCHAR *destination = NULL;
+    if (path[0]) {
+        if (node || (row >= 0 && entries[row].folder)) destination = path;
+        else if (pane == list && row < 0) destination = current;
+    }
+
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
     if (node || row >= 0) {
@@ -722,9 +732,9 @@ static void contextMenu(HWND pane, POINT screen)
         SetMenuDefaultItem(menu, OPEN, FALSE);
         if (node || entries[row].folder)
             AppendMenuW(menu, MF_STRING, OPEN_NEW, L"新しいウィンドウで開く(&N)\tCtrl+Enter");
-        AppendMenuW(menu, canRename(pane, node) ? MF_STRING : MF_GRAYED,
-                    RENAME_ITEM, L"名前の変更(&M)\tF2");
         if (node) {
+            AppendMenuW(menu, canRename(pane, node) ? MF_STRING : MF_GRAYED,
+                        RENAME_ITEM, L"名前の変更(&M)\tF2");
             TreeView_SelectDropTarget(tree, node);
             BOOL expanded = TreeView_GetItemState(tree, node, TVIS_EXPANDED);
             AppendMenuW(menu, MF_STRING, TOGGLE, expanded ? L"折りたたむ(&E)" : L"展開(&E)");
@@ -742,8 +752,11 @@ static void contextMenu(HWND pane, POINT screen)
     }
     if (path[0]) {
         AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
-        if (pane == list && current[0]) {
-            addEditItems(menu, row >= 0);
+        BOOL editable = pane == list && current[0] && row >= 0;
+        if (editable || destination) {
+            addEditItems(menu, editable, destination);
+            if (editable && !canRename(list, NULL))
+                EnableMenuItem(menu, RENAME_ITEM, MF_BYCOMMAND | MF_GRAYED);
             AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
         }
         AppendMenuW(menu, MF_STRING, COPY_PATH, L"パスをコピー(&A)");
@@ -768,8 +781,8 @@ static void contextMenu(HWND pane, POINT screen)
     case HISTORY_BACK: case HISTORY_FORWARD:
     case UP:
     case REFRESH: SendMessageW(window, WM_COMMAND, command, 0); break;
-    case FILE_COPY: case FILE_CUT: case FILE_PASTE: case FILE_RECYCLE: case FILE_ERASE:
-        editFiles(command);
+    case FILE_CUT: case FILE_COPY: case FILE_PASTE: case CMD_DELETE:
+        editFiles(command, destination);
         break;
     case COPY_PATH: if (path[0]) copyPath(path); break;
     case PROPERTIES: {
@@ -867,9 +880,7 @@ static HMENU makeMenu(void)
     AppendMenuW(view, MF_STRING, FOCUS_LIST, L"ファイル一覧(&L)\tCtrl+2");
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)file, L"ファイル(&F)");
     HMENU edit = CreatePopupMenu();
-    AppendMenuW(edit, MF_STRING, RENAME_ITEM, L"名前の変更(&M)\tF2");
-    AppendMenuW(edit, MF_SEPARATOR, 0, NULL);
-    addEditItems(edit, TRUE);
+    addEditItems(edit, TRUE, current);
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)edit, L"編集(&E)");
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)view, L"表示(&V)");
     return menu;
@@ -1067,8 +1078,8 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return notify((NMHDR *)lp);
     case WM_INITMENU:
         if ((HMENU)wp != GetMenu(hwnd)) break;
-        for (UINT id = FILE_COPY; id <= FILE_ERASE; ++id) {
-            BOOL enabled = id == FILE_PASTE ? canPaste() :
+        for (UINT id = FILE_CUT; id <= CMD_DELETE; ++id) {
+            BOOL enabled = id == FILE_PASTE ? canPaste(current) :
                            current[0] && GetFocus() == list && ListView_GetSelectedCount(list);
             EnableMenuItem((HMENU)wp, id, MF_BYCOMMAND | (enabled ? MF_ENABLED : MF_GRAYED));
         }
@@ -1083,8 +1094,8 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case CMD_VIEW_DETAILS: case CMD_VIEW_ICONS: case CMD_VIEW_LIST:
             changeView(LOWORD(wp));
             break;
-        case FILE_COPY: case FILE_CUT: case FILE_PASTE: case FILE_RECYCLE: case FILE_ERASE:
-            editFiles(LOWORD(wp));
+        case FILE_CUT: case FILE_COPY: case FILE_PASTE: case CMD_DELETE:
+            editFiles(LOWORD(wp), current);
             break;
         case RENAME_ITEM: beginRename(GetFocus(), node); break;
         case OPEN:
@@ -1145,7 +1156,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR cmd, int show)
         { FVIRTKEY, VK_F2, RENAME_ITEM },
         { FVIRTKEY | FCONTROL, 'C', FILE_COPY }, { FVIRTKEY | FCONTROL, 'X', FILE_CUT },
         { FVIRTKEY | FCONTROL, 'V', FILE_PASTE },
-        { FVIRTKEY, VK_DELETE, FILE_RECYCLE }, { FVIRTKEY | FSHIFT, VK_DELETE, FILE_ERASE },
+        { FVIRTKEY, VK_DELETE, CMD_DELETE }, { FVIRTKEY | FSHIFT, VK_DELETE, CMD_DELETE },
         { FVIRTKEY, VK_BACK, HISTORY_BACK },
         { FVIRTKEY | FALT, VK_LEFT, HISTORY_BACK },
         { FVIRTKEY | FALT, VK_RIGHT, HISTORY_FORWARD },
