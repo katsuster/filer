@@ -48,6 +48,8 @@ static int count, folders, folderIcon, split, dpi;
 static WCHAR current[MAX_PATH];
 static History history;
 static HTREEITEM desktopNode, computerNode;
+// The keyboard cursor may move independently of the directory shown in the list.
+static HTREEITEM currentNode;
 static WCHAR computerLabel[] = L"マイコンピュータ";
 static WCHAR desktopPath[MAX_PATH];
 static BOOL dragging;
@@ -397,6 +399,11 @@ static BOOL navigate(HTREEITEM node, BOOL refresh)
     if (n > 1 && (sortColumn != COL_NAME || descending)) orderRows();
     folders = 0;
     while (folders < n && entries[folders].folder) ++folders;
+    if (currentNode != node) {
+        if (currentNode) TreeView_SetItemState(tree, currentNode, 0, TVIS_BOLD);
+        currentNode = node;
+        TreeView_SetItemState(tree, currentNode, TVIS_BOLD, TVIS_BOLD);
+    }
     wcscpy(current, path);
     if (!refresh && !history.restoring) {
         historyRecord(&history, current);
@@ -409,6 +416,14 @@ static BOOL navigate(HTREEITEM node, BOOL refresh)
     ListView_SetItemCount(list, count);
     if (count) ListView_EnsureVisible(list, 0, FALSE);
     updateStatus();
+    return TRUE;
+}
+
+static BOOL openNode(HTREEITEM node)
+{
+    if (!node || (node != currentNode && !navigate(node, FALSE))) return FALSE;
+    if (TreeView_GetSelection(tree) != node) TreeView_SelectItem(tree, node);
+    TreeView_EnsureVisible(tree, node);
     return TRUE;
 }
 
@@ -464,7 +479,7 @@ static void openEntry(int index, bool separate)
         launchFiler(path);
         return;
     }
-    HTREEITEM parent = TreeView_GetSelection(tree);
+    HTREEITEM parent = currentNode;
     // A previously expanded branch may predate the current listing.
     for (int attempt = 0; attempt < 2; ++attempt) {
         if (attempt) populate(parent, entries, count);
@@ -473,7 +488,7 @@ static void openEntry(int index, bool separate)
             nodeName(c, name);
             if (!wcscmp(name, e->name)) {
                 TreeView_Expand(tree, parent, TVE_EXPAND);
-                TreeView_SelectItem(tree, c);
+                openNode(c);
                 return;
             }
         }
@@ -706,9 +721,21 @@ static BOOL finishTreeRename(const TVITEMW *item)
     WCHAR base[MAX_PATH], oldName[MAX_PATH];
     nodeName(item->hItem, oldName);
     if (!nodePath(parent, base) || !renameItem(base, oldName, item->pszText)) return FALSE;
-    joinPath(current, base, item->pszText);
-    updateTitle(item->pszText);
-    updateStatus();
+    if (item->hItem == currentNode) {
+        joinPath(current, base, item->pszText);
+        updateTitle(item->pszText);
+        updateStatus();
+    } else if (!wcscmp(base, current)) {
+        // Rebuild the visible listing only after the tree editor has closed.
+        PostMessageW(window, WM_COMMAND, REFRESH, 0);
+    } else if (currentNode) {
+        // Renaming an ancestor also changes the active directory's path.
+        for (HTREEITEM p = TreeView_GetParent(tree, currentNode); p; p = TreeView_GetParent(tree, p)) {
+            if (p != item->hItem) continue;
+            PostMessageW(window, WM_COMMAND, REFRESH, 0);
+            break;
+        }
+    }
     return TRUE;
 }
 
@@ -727,8 +754,7 @@ static BOOL finishListRename(const LVITEMW *item)
 
 static void reselectRenamed(void)
 {
-    HTREEITEM node = TreeView_GetSelection(tree);
-    if (!node || wcscmp(current, renamedFolder) || !navigate(node, TRUE)) return;
+    if (!currentNode || wcscmp(current, renamedFolder) || !navigate(currentNode, TRUE)) return;
     for (int i = 0; i < count; ++i) {
         if (wcscmp(rows[i].entry->name, renamedName)) continue;
         ListView_SetItemState(list, i, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
@@ -887,8 +913,7 @@ static void contextMenu(HWND pane, POINT screen)
             AppendMenuW(menu, MF_STRING, TOGGLE, expanded ? L"折りたたむ(&E)" : L"展開(&E)");
         }
     } else {
-        HTREEITEM selected = TreeView_GetSelection(tree);
-        BOOL canGoUp = selected && TreeView_GetParent(tree, selected);
+        BOOL canGoUp = currentNode && TreeView_GetParent(tree, currentNode);
         if (pane == list) {
             addViewItems(menu);
             AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
@@ -919,7 +944,7 @@ static void contextMenu(HWND pane, POINT screen)
         BOOL separate = command == OPEN_NEW || (GetKeyState(VK_CONTROL) & 0x8000);
         if (!node) openSelection(row, separate);
         else if (separate) launchTreeNode(node);
-        else TreeView_SelectItem(tree, node);
+        else openNode(node);
         break;
     }
     case RENAME_ITEM: beginRename(pane, node); break;
@@ -959,9 +984,16 @@ static LRESULT notify(NMHDR *hdr)
             return !canRename(tree, ((NMTVDISPINFOW *)hdr)->item.hItem);
         if (hdr->code == TVN_ENDLABELEDITW)
             return finishTreeRename(&((NMTVDISPINFOW *)hdr)->item);
+        // NM_CLICK also fires on a row already highlighted by the keyboard.
+        if (hdr->code == NM_CLICK) {
+            DWORD pos = GetMessagePos();
+            TVHITTESTINFO hit = { .pt = { GET_X_LPARAM(pos), GET_Y_LPARAM(pos) } };
+            ScreenToClient(tree, &hit.pt);
+            TreeView_HitTest(tree, &hit);
+            if (hit.hItem && (hit.flags & TVHT_ONITEM)) openNode(hit.hItem);
+            return 0;
+        }
         NMTREEVIEWW *event = (NMTREEVIEWW *)hdr;
-        if (hdr->code == TVN_SELCHANGINGW && event->itemNew.hItem)
-            return !navigate(event->itemNew.hItem, FALSE);
         if (hdr->code == TVN_ITEMEXPANDINGW && event->action == TVE_EXPAND)
             return !expandNode(event->itemNew.hItem);
     } else if (hdr->hwndFrom == list) {
@@ -1078,11 +1110,7 @@ static bool visitHistory(const WCHAR *path)
             return false;
     }
     HTREEITEM node = *path ? findFolderNode(path) : computerNode;
-    if (!node) return false;
-    TreeView_SelectItem(tree, node);
-    if (TreeView_GetSelection(tree) != node) return false;
-    TreeView_EnsureVisible(tree, node);
-    return true;
+    return openNode(node);
 }
 
 static HTREEITEM requestedNode(void)
@@ -1138,8 +1166,7 @@ static void loadTreeRoots(void)
     }
     if (!start) start = computerNode;
     HTREEITEM requested = requestedNode();
-    if (requested) TreeView_SelectItem(tree, requested);
-    if (start && !TreeView_GetSelection(tree)) TreeView_SelectItem(tree, start);
+    if (!openNode(requested) && !openNode(start)) openNode(computerNode);
 }
 
 static BOOL createControls(HINSTANCE instance)
@@ -1237,7 +1264,8 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         EnableMenuItem((HMENU)wp, RENAME_ITEM, MF_BYCOMMAND |
                        (canRename(GetFocus(), TreeView_GetSelection(tree)) ? MF_ENABLED : MF_GRAYED));
         EnableMenuItem((HMENU)wp, OPEN, MF_BYCOMMAND |
-                       (ListView_GetSelectedCount(list) ? MF_ENABLED : MF_GRAYED));
+                       ((GetFocus() == tree ? TreeView_GetSelection(tree) != NULL :
+                         ListView_GetSelectedCount(list) != 0) ? MF_ENABLED : MF_GRAYED));
         return 0;
     case WM_COMMAND: {
         HTREEITEM node = TreeView_GetSelection(tree);
@@ -1252,8 +1280,10 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case OPEN:
         case OPEN_NEW: {
             BOOL separate = LOWORD(wp) == OPEN_NEW || (GetKeyState(VK_CONTROL) & 0x8000);
-            if (GetFocus() == tree && separate) launchTreeNode(node);
-            else openSelection(-1, separate);
+            if (GetFocus() == tree) {
+                if (separate) launchTreeNode(node);
+                else openNode(node);
+            } else openSelection(-1, separate);
             break;
         }
         case HISTORY_BACK: case HISTORY_FORWARD:
@@ -1261,10 +1291,9 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             updateHistoryMenu(viewMenu);
             break;
         case UP:
-            if (node && TreeView_GetParent(tree, node))
-                TreeView_SelectItem(tree, TreeView_GetParent(tree, node));
+            if (currentNode) openNode(TreeView_GetParent(tree, currentNode));
             break;
-        case REFRESH: if (node) navigate(node, TRUE); break;
+        case REFRESH: if (currentNode) navigate(currentNode, TRUE); break;
         case FOCUS_TREE: SetFocus(tree); break;
         case FOCUS_LIST: SetFocus(list); break;
         case QUIT: DestroyWindow(hwnd); break;
@@ -1331,6 +1360,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR cmd, int show)
         // Leave Ctrl+C/X/V and Delete to the inline text editor.
         BOOL paneKey = msg.hwnd == tree || msg.hwnd == list || msg.hwnd == mainWindow;
         if (paneKey && TranslateAcceleratorW(mainWindow, accel, &msg)) continue;
+        if (msg.hwnd == tree && msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN) {
+            openNode(TreeView_GetSelection(tree));
+            continue;
+        }
         if (msg.message == WM_KEYDOWN && msg.wParam == VK_TAB) {
             SetFocus(GetFocus() == tree ? list : tree);
             continue;
