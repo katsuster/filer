@@ -1,4 +1,19 @@
 #include "selection.h"
+#include <wctype.h>
+
+int findPrefix(const wchar_t *prefix, int start, int count, const wchar_t *(*nameAt)(int))
+{
+    if (!prefix || !*prefix || count <= 0) return -1;
+    int row = start >= 0 && start < count ? start : 0;
+    for (int left = count; left > 0; --left) {
+        const wchar_t *name = nameAt(row);
+        size_t i = 0;
+        while (prefix[i] && name[i] && towlower(prefix[i]) == towlower(name[i])) ++i;
+        if (!prefix[i]) return row;
+        if (++row == count) row = 0;
+    }
+    return -1;
+}
 
 bool joinPath(wchar_t *out, const wchar_t *base, const wchar_t *name)
 {

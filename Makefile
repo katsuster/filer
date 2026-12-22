@@ -2,7 +2,7 @@ CROSS ?= x86_64-w64-mingw32-
 CC = $(CROSS)gcc
 RC = $(CROSS)windres
 
-build/filer.exe: filer.c selection.c selection.h fileops.c fileops.h resource.h build/resources.o
+build/filer.exe: filer.c history.c history.h selection.c selection.h fileops.c fileops.h resource.h build/resources.o
 	$(CC) -std=c11 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -Wall -Wextra -Wpedantic -municode -mwindows -s $(filter %.c %.o,$^) -o $@ -lcomctl32 -lshell32 -lshlwapi -lgdi32 -lole32 -luuid
 
 build/resources.o: filer.rc filer.manifest resource.h filer.ico
@@ -15,18 +15,18 @@ clean:
 
 HOSTCC ?= cc
 TEST_FLAGS = -std=c11 -Wall -Wextra -Wpedantic -Werror -I.
-TEST_SOURCES = tests/test_selection.c selection.c
+TEST_SOURCES = tests/test_selection.c selection.c history.c
 
 test: build/test-selection
 	./build/test-selection
 
-build/test-selection: $(TEST_SOURCES) selection.h
+build/test-selection: $(TEST_SOURCES) selection.h history.h
 	mkdir -p build
 	$(HOSTCC) $(TEST_FLAGS) $(TEST_SOURCES) -o $@
 
 test-windows: build/test-selection.exe
 
-build/test-selection.exe: $(TEST_SOURCES) selection.h
+build/test-selection.exe: $(TEST_SOURCES) selection.h history.h
 	mkdir -p build
 	$(CC) $(TEST_FLAGS) $(TEST_SOURCES) -o $@
 

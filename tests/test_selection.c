@@ -1,4 +1,5 @@
 #include "selection.h"
+#include "history.h"
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -27,6 +28,26 @@ static bool nextSelected(int *row, SelectedItem *item)
         }
     }
     return false;
+}
+
+static const wchar_t *nameAt(int row)
+{
+    static const wchar_t *names[] = { L"資料", L"myreport.txt", L"Report.doc", L"reply.txt" };
+    CHECK(row >= 0 && (size_t)row < LENGTH(names));
+    return names[row];
+}
+
+static void testPrefix(void)
+{
+    CHECK(findPrefix(L"rep", 0, 4, nameAt) == 2);
+    CHECK(findPrefix(L"REP", 3, 4, nameAt) == 3);
+    CHECK(findPrefix(L"repo", 3, 4, nameAt) == 2);
+    CHECK(findPrefix(L"資", 1, 4, nameAt) == 0);
+    CHECK(findPrefix(L"資料", 4, 4, nameAt) == 0);
+    CHECK(findPrefix(L"資料集", 0, 4, nameAt) == -1);
+    CHECK(findPrefix(L"txt", 0, 4, nameAt) == -1);
+    CHECK(findPrefix(L"", 0, 4, nameAt) == -1);
+    CHECK(findPrefix(L"rep", 0, 0, nameAt) == -1);
 }
 
 static void testSizes(void)
@@ -122,13 +143,82 @@ static void testOpen(void)
     CHECK(opened == 1 && !prompts);
 }
 
+static History history;
+
+static bool visit(const wchar_t *path)
+{
+    if (!wcscmp(path, L"missing")) return false;
+    // The tree notifies the owner again when a history target is selected.
+    historyRecord(&history, path);
+    return true;
+}
+
+static void testHistoryNavigation(void)
+{
+    CHECK(!historyMove(&history, -1, visit));
+    CHECK(!historyMove(&history, 1, visit));
+    historyRecord(&history, L"");
+    historyRecord(&history, L"C:\\");
+    historyRecord(&history, L"C:\\資料");
+    historyRecord(&history, L"C:\\資料");
+    CHECK(history.count == 3 && history.position == 2);
+    CHECK(!historyCanMove(&history, 1));
+    CHECK(historyMove(&history, -1, visit));
+    CHECK(historyMove(&history, -1, visit));
+    CHECK(!history.paths[history.position][0]);
+    CHECK(!historyCanMove(&history, -1));
+    CHECK(historyMove(&history, 1, visit));
+    CHECK(!wcscmp(history.paths[history.position], L"C:\\"));
+    historyRecord(&history, L"C:\\");
+    CHECK(historyCanMove(&history, 1));
+    historyRecord(&history, L"D:\\");
+    CHECK(history.count == 3 && !historyCanMove(&history, 1));
+    CHECK(!wcscmp(history.paths[history.position], L"D:\\"));
+
+    history = (History){0};
+    historyRecord(&history, L"missing");
+    historyRecord(&history, L"C:\\old");
+    CHECK(!historyMove(&history, -1, visit) && history.position == 1);
+    historyRecord(&history, L"missing");
+    historyRecord(&history, L"C:\\old\\child");
+    CHECK(historyMove(&history, -1, visit) && history.position == 1);
+    historyRename(&history, L"C:\\old", L"C:\\renamed");
+    CHECK(!wcscmp(history.paths[1], L"C:\\renamed"));
+    CHECK(historyMove(&history, 1, visit) && history.position == 3);
+    CHECK(!wcscmp(history.paths[3], L"C:\\renamed\\child"));
+    historyRecord(&history, L"C:\\renamed2");
+    historyRename(&history, L"C:\\renamed", L"C:\\x");
+    CHECK(!wcscmp(history.paths[3], L"C:\\x\\child"));
+    CHECK(!wcscmp(history.paths[4], L"C:\\renamed2"));
+
+}
+
+static void testHistory(void)
+{
+    if (HISTORY_CAPACITY >= 5) testHistoryNavigation();
+    history = (History){0};
+    for (int i = 0; i < HISTORY_CAPACITY + 3; ++i) {
+        wchar_t path[40];
+        swprintf(path, LENGTH(path), L"D:\\%d", i);
+        historyRecord(&history, path);
+    }
+    CHECK(history.count == HISTORY_CAPACITY);
+    CHECK(history.position == HISTORY_CAPACITY - 1);
+    CHECK(!wcscmp(history.paths[0], L"D:\\3"));
+    for (int i = 1; i < HISTORY_CAPACITY; ++i)
+        CHECK(historyMove(&history, -1, visit));
+    CHECK(!historyMove(&history, -1, visit));
+}
+
 int main(void)
 {
+    testHistory();
+    testPrefix();
     testOpen();
     testNames();
     testSizes();
     testJoin();
     testPaths();
-    puts("PASS: openRows, validItemName, selectedBytes, joinPath, selectedPaths");
+    puts("PASS: history, findPrefix, openRows, validItemName, selectedBytes, joinPath, selectedPaths");
     return 0;
 }

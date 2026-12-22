@@ -13,10 +13,12 @@
 #include "resource.h"
 #include "fileops.h"
 #include "selection.h"
+#include "history.h"
 
 _Static_assert(MAX_PATH == PATH_CAPACITY, "Path buffer sizes must match");
 
-enum { OPEN = 101, UP, REFRESH, QUIT, FOCUS_TREE, FOCUS_LIST, RENAME_ITEM, OPEN_NEW };
+enum { OPEN = 101, UP, REFRESH, QUIT, FOCUS_TREE, FOCUS_LIST, RENAME_ITEM, OPEN_NEW,
+       HISTORY_BACK, HISTORY_FORWARD };
 enum { CMD_VIEW_DETAILS = 401, CMD_VIEW_ICONS, CMD_VIEW_LIST };
 static UINT viewMode = CMD_VIEW_DETAILS;
 static HMENU viewMenu;
@@ -33,6 +35,7 @@ static HWND previousFocus;
 static Entry *entries;
 static int count, folders, folderIcon, split, dpi;
 static WCHAR current[MAX_PATH];
+static History history;
 static HTREEITEM desktopNode, computerNode;
 static WCHAR computerLabel[] = L"マイコンピュータ";
 static WCHAR desktopPath[MAX_PATH];
@@ -229,6 +232,12 @@ static void updateTitle(const WCHAR *name)
     SetWindowTextW(window, title);
 }
 
+static void updateHistoryMenu(HMENU menu)
+{
+    EnableMenuItem(menu, HISTORY_BACK, historyCanMove(&history, -1) ? MF_ENABLED : MF_GRAYED);
+    EnableMenuItem(menu, HISTORY_FORWARD, historyCanMove(&history, 1) ? MF_ENABLED : MF_GRAYED);
+}
+
 static BOOL navigate(HTREEITEM node, BOOL refresh)
 {
     // An empty current path denotes the virtual drive list.
@@ -247,6 +256,10 @@ static BOOL navigate(HTREEITEM node, BOOL refresh)
     folders = 0;
     while (folders < n && entries[folders].folder) ++folders;
     wcscpy(current, path);
+    if (!refresh && !history.restoring) {
+        historyRecord(&history, current);
+        updateHistoryMenu(viewMenu);
+    }
     WCHAR name[MAX_PATH];
     nodeName(node, name);
     updateTitle(name);
@@ -533,6 +546,7 @@ static BOOL renameItem(const WCHAR *base, const WCHAR *oldName, const WCHAR *nam
         report(to, GetLastError());
         return FALSE;
     }
+    historyRename(&history, from, to);
     return TRUE;
 }
 
@@ -638,6 +652,13 @@ static BOOL handleListClick(const MSG *msg)
     return FALSE;
 }
 
+static void addHistoryItems(HMENU menu)
+{
+    AppendMenuW(menu, MF_STRING, HISTORY_BACK, L"戻る(&B)\tAlt+← / Backspace");
+    AppendMenuW(menu, MF_STRING, HISTORY_FORWARD, L"進む(&F)\tAlt+→");
+    updateHistoryMenu(menu);
+}
+
 static void contextMenu(HWND pane, POINT screen)
 {
     enum { COPY_PATH = 201, PROPERTIES, TOGGLE };
@@ -715,6 +736,7 @@ static void contextMenu(HWND pane, POINT screen)
             addViewItems(menu);
             AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
         }
+        addHistoryItems(menu);
         AppendMenuW(menu, canGoUp ? MF_STRING : MF_GRAYED, UP, L"上の階層へ(&U)\tAlt+↑");
         AppendMenuW(menu, MF_STRING, REFRESH, L"最新の情報に更新(&R)\tF5");
     }
@@ -743,6 +765,7 @@ static void contextMenu(HWND pane, POINT screen)
     case RENAME_ITEM: beginRename(pane, node); break;
     case TOGGLE: TreeView_Expand(tree, node, TVE_TOGGLE); break;
     case CMD_VIEW_DETAILS: case CMD_VIEW_ICONS: case CMD_VIEW_LIST:
+    case HISTORY_BACK: case HISTORY_FORWARD:
     case UP:
     case REFRESH: SendMessageW(window, WM_COMMAND, command, 0); break;
     case FILE_COPY: case FILE_CUT: case FILE_PASTE: case FILE_RECYCLE: case FILE_ERASE:
@@ -757,6 +780,11 @@ static void contextMenu(HWND pane, POINT screen)
         break;
     }
     }
+}
+
+static const WCHAR *entryName(int row)
+{
+    return entries[row].name;
 }
 
 static LRESULT notify(NMHDR *hdr)
@@ -778,6 +806,12 @@ static LRESULT notify(NMHDR *hdr)
             return !expandNode(event->itemNew.hItem);
     } else if (hdr->hwndFrom == list) {
         switch (hdr->code) {
+        case LVN_ODFINDITEMW: {
+            // The list control handles the typing interval, focus and scrolling.
+            const NMLVFINDITEMW *find = (const NMLVFINDITEMW *)hdr;
+            if (!(find->lvfi.flags & (LVFI_STRING | LVFI_PARTIAL))) return -1;
+            return findPrefix(find->lvfi.psz, find->iStart, count, entryName);
+        }
         case LVN_BEGINLABELEDITW:
             return !canRename(list, NULL);
         case LVN_ENDLABELEDITW:
@@ -825,6 +859,7 @@ static HMENU makeMenu(void)
     viewMenu = view;
     addViewItems(view);
     AppendMenuW(view, MF_SEPARATOR, 0, NULL);
+    addHistoryItems(view);
     AppendMenuW(view, MF_STRING, UP, L"上の階層へ(&U)\tAlt+↑");
     AppendMenuW(view, MF_STRING, REFRESH, L"最新の情報に更新(&R)\tF5");
     AppendMenuW(view, MF_SEPARATOR, 0, NULL);
@@ -841,7 +876,7 @@ static HMENU makeMenu(void)
 }
 
 /* Resolve the requested folder through the tree without selecting intermediate rows. */
-static HTREEITEM startupFolder(const WCHAR *path)
+static HTREEITEM findFolderNode(const WCHAR *path)
 {
     HTREEITEM node = computerNode;
     const WCHAR *part = path;
@@ -873,6 +908,22 @@ static HTREEITEM startupFolder(const WCHAR *path)
     return node;
 }
 
+static bool visitHistory(const WCHAR *path)
+{
+    // The virtual computer view is represented by an empty path.
+    if (*path) {
+        DWORD attributes = GetFileAttributesW(path);
+        if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY))
+            return false;
+    }
+    HTREEITEM node = *path ? findFolderNode(path) : computerNode;
+    if (!node) return false;
+    TreeView_SelectItem(tree, node);
+    if (TreeView_GetSelection(tree) != node) return false;
+    TreeView_EnsureVisible(tree, node);
+    return true;
+}
+
 static HTREEITEM requestedNode(void)
 {
     int argc;
@@ -883,7 +934,7 @@ static HTREEITEM requestedNode(void)
     if (argc == 3 && !wcscmp(argv[1], L"--folder")) {
         WCHAR path[MAX_PATH];
         DWORD len = GetFullPathNameW(argv[2], MAX_PATH, path, NULL);
-        if (len && len < MAX_PATH) node = startupFolder(path);
+        if (len && len < MAX_PATH) node = findFolderNode(path);
         if (!node) report(argv[2], ERROR_PATH_NOT_FOUND);
     }
     LocalFree(argv);
@@ -1043,6 +1094,10 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             else openSelection(-1, separate);
             break;
         }
+        case HISTORY_BACK: case HISTORY_FORWARD:
+            historyMove(&history, LOWORD(wp) == HISTORY_BACK ? -1 : 1, visitHistory);
+            updateHistoryMenu(viewMenu);
+            break;
         case UP:
             if (node && TreeView_GetParent(tree, node))
                 TreeView_SelectItem(tree, TreeView_GetParent(tree, node));
@@ -1091,6 +1146,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR cmd, int show)
         { FVIRTKEY | FCONTROL, 'C', FILE_COPY }, { FVIRTKEY | FCONTROL, 'X', FILE_CUT },
         { FVIRTKEY | FCONTROL, 'V', FILE_PASTE },
         { FVIRTKEY, VK_DELETE, FILE_RECYCLE }, { FVIRTKEY | FSHIFT, VK_DELETE, FILE_ERASE },
+        { FVIRTKEY, VK_BACK, HISTORY_BACK },
+        { FVIRTKEY | FALT, VK_LEFT, HISTORY_BACK },
+        { FVIRTKEY | FALT, VK_RIGHT, HISTORY_FORWARD },
         { FVIRTKEY, VK_F5, REFRESH }, { FVIRTKEY | FALT, VK_UP, UP },
         { FVIRTKEY | FCONTROL, '1', FOCUS_TREE }, { FVIRTKEY | FCONTROL, '2', FOCUS_LIST }
     };

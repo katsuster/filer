@@ -17,6 +17,7 @@ typedef struct {
 typedef bool (*NextSelected)(int *row, SelectedItem *item);
 
 bool validItemName(const wchar_t *name);
+int findPrefix(const wchar_t *prefix, int start, int count, const wchar_t *(*nameAt)(int));
 bool joinPath(wchar_t *out, const wchar_t *base, const wchar_t *name);
 uint64_t selectedBytes(NextSelected next);
 /* Returns the number of characters including both final NULs, or zero on error. */
