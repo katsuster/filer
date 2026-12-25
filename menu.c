@@ -24,9 +24,9 @@ static void addEditItems(HMENU menu, BOOL selection, PasteMode paste)
 
 static void addViewItems(HMENU menu)
 {
-    AppendMenuW(menu, MF_STRING, CMD_VIEW_DETAILS, L"詳細(&D)");
     AppendMenuW(menu, MF_STRING, CMD_VIEW_ICONS, L"アイコン(&I)");
     AppendMenuW(menu, MF_STRING, CMD_VIEW_LIST, L"一覧(&S)");
+    AppendMenuW(menu, MF_STRING, CMD_VIEW_DETAILS, L"詳細(&D)");
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
 }
 
@@ -40,7 +40,7 @@ static void addNavigationItems(HMENU menu)
 
 static void updateViewItems(HMENU menu, const MenuState *state)
 {
-    CheckMenuRadioItem(menu, CMD_VIEW_DETAILS, CMD_VIEW_LIST, state->viewMode, MF_BYCOMMAND);
+    CheckMenuRadioItem(menu, CMD_VIEW_ICONS, CMD_VIEW_DETAILS, state->viewMode, MF_BYCOMMAND);
     enableCommand(menu, HISTORY_BACK, state->canBack);
     enableCommand(menu, HISTORY_FORWARD, state->canForward);
 }
