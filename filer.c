@@ -12,17 +12,14 @@
 #include <stdlib.h>
 #include <limits.h>
 #include "resource.h"
+#include "menu.h"
 #include "fileops.h"
 #include "selection.h"
 #include "history.h"
 
 _Static_assert(MAX_PATH == PATH_CAPACITY, "Path buffer sizes must match");
 
-enum { OPEN = 101, UP, REFRESH, QUIT, FOCUS_TREE, FOCUS_LIST, RENAME_ITEM, OPEN_NEW,
-       HISTORY_BACK, HISTORY_FORWARD };
-enum { CMD_VIEW_DETAILS = 401, CMD_VIEW_ICONS, CMD_VIEW_LIST };
 static UINT viewMode = CMD_VIEW_DETAILS;
-static HMENU viewMenu;
 typedef struct {
     WCHAR name[MAX_PATH];
     FILETIME modified;
@@ -365,12 +362,6 @@ static void updateTitle(const WCHAR *name)
     SetWindowTextW(window, title);
 }
 
-static void updateHistoryMenu(HMENU menu)
-{
-    EnableMenuItem(menu, HISTORY_BACK, historyCanMove(&history, -1) ? MF_ENABLED : MF_GRAYED);
-    EnableMenuItem(menu, HISTORY_FORWARD, historyCanMove(&history, 1) ? MF_ENABLED : MF_GRAYED);
-}
-
 static BOOL navigate(HTREEITEM node, BOOL refresh)
 {
     // An empty current path denotes the virtual drive list.
@@ -405,10 +396,7 @@ static BOOL navigate(HTREEITEM node, BOOL refresh)
         TreeView_SetItemState(tree, currentNode, TVIS_BOLD, TVIS_BOLD);
     }
     wcscpy(current, path);
-    if (!refresh && !history.restoring) {
-        historyRecord(&history, current);
-        updateHistoryMenu(viewMenu);
-    }
+    if (!refresh) historyRecord(&history, current);
     WCHAR name[MAX_PATH];
     nodeName(node, name);
     updateTitle(name);
@@ -594,22 +582,6 @@ static BOOL canPaste(const WCHAR *destination)
     return destination && destination[0] && IsClipboardFormatAvailable(CF_HDROP);
 }
 
-static void addEditItems(HMENU menu, BOOL selection, const WCHAR *destination)
-{
-    if (selection) {
-        AppendMenuW(menu, MF_STRING, FILE_CUT, L"切り取り(&X)\tCtrl+X");
-        AppendMenuW(menu, MF_STRING, FILE_COPY, L"コピー(&C)\tCtrl+C");
-    }
-    if (destination) {
-        AppendMenuW(menu, canPaste(destination) ? MF_STRING : MF_GRAYED, FILE_PASTE,
-                    destination == current ? L"貼り付け(&V)\tCtrl+V" : L"貼り付け(&V)");
-    }
-    if (selection) {
-        AppendMenuW(menu, MF_STRING, CMD_DELETE, L"削除(&D)\tDel");
-        AppendMenuW(menu, MF_STRING, RENAME_ITEM, L"名前の変更(&M)\tF2");
-    }
-}
-
 static BOOL confirmDelete(const WCHAR *paths, int n, BOOL recycle)
 {
     WCHAR target[MAX_PATH + 64], message[1024];
@@ -764,14 +736,6 @@ static void reselectRenamed(void)
     }
 }
 
-static void addViewItems(HMENU menu)
-{
-    AppendMenuW(menu, MF_STRING, CMD_VIEW_DETAILS, L"詳細(&D)");
-    AppendMenuW(menu, MF_STRING, CMD_VIEW_ICONS, L"アイコン(&I)");
-    AppendMenuW(menu, MF_STRING, CMD_VIEW_LIST, L"一覧(&S)");
-    CheckMenuRadioItem(menu, CMD_VIEW_DETAILS, CMD_VIEW_LIST, viewMode, MF_BYCOMMAND);
-}
-
 static void changeView(UINT mode)
 {
     if (mode == viewMode) return;
@@ -786,7 +750,6 @@ static void changeView(UINT mode)
     if (mode == CMD_VIEW_ICONS) ListView_SetIconSpacing(list, px(108), px(86));
     viewMode = mode;
     if (mode == CMD_VIEW_DETAILS) updateSortArrow();
-    CheckMenuRadioItem(viewMenu, CMD_VIEW_DETAILS, CMD_VIEW_LIST, mode, MF_BYCOMMAND);
     if (anchor >= 0) ListView_EnsureVisible(list, anchor, FALSE);
     InvalidateRect(list, NULL, TRUE);
 }
@@ -828,16 +791,45 @@ static BOOL handleListClick(const MSG *msg)
     return FALSE;
 }
 
-static void addHistoryItems(HMENU menu)
+typedef struct {
+    HWND pane;
+    HTREEITEM node;
+    int row;
+    const WCHAR *path;  // Only a context menu has a hit-tested path.
+    const WCHAR *destination;
+} CommandTarget;
+
+static void executeCommand(UINT command, const CommandTarget *target);
+
+static MenuState menuState(const CommandTarget *target)
 {
-    AppendMenuW(menu, MF_STRING, HISTORY_BACK, L"戻る(&B)\tAlt+← / Backspace");
-    AppendMenuW(menu, MF_STRING, HISTORY_FORWARD, L"進む(&F)\tAlt+→");
-    updateHistoryMenu(menu);
+    BOOL listSelection = target->pane == list &&
+        (target->path ? target->row >= 0 : ListView_GetSelectedCount(list) != 0);
+    return (MenuState){
+        .viewMode = viewMode,
+        .canBack = historyCanMove(&history, -1),
+        .canForward = historyCanMove(&history, 1),
+        .canGoUp = currentNode && TreeView_GetParent(tree, currentNode),
+        .canOpen = target->node || listSelection,
+        .canEdit = current[0] && listSelection,
+        .canRename = canRename(target->pane, target->node),
+        .canPaste = canPaste(target->destination)
+    };
+}
+
+static CommandTarget focusedTarget(void)
+{
+    HWND pane = GetFocus();
+    return (CommandTarget){
+        .pane = pane,
+        .node = pane == tree ? TreeView_GetSelection(tree) : NULL,
+        .row = -1,
+        .destination = current
+    };
 }
 
 static void contextMenu(HWND pane, POINT screen)
 {
-    enum { COPY_PATH = 201, PROPERTIES, TOGGLE };
     BOOL keyboard = screen.x == -1 && screen.y == -1;
     POINT p = screen;
     ScreenToClient(pane, &p);
@@ -898,73 +890,24 @@ static void contextMenu(HWND pane, POINT screen)
         else if (pane == list && row < 0) destination = current;
     }
 
-    HMENU menu = CreatePopupMenu();
-    if (!menu) return;
-    if (node || row >= 0) {
-        AppendMenuW(menu, MF_STRING, OPEN, L"開く(&O)");
-        SetMenuDefaultItem(menu, OPEN, FALSE);
-        if (node || rows[row].entry->folder)
-            AppendMenuW(menu, MF_STRING, OPEN_NEW, L"新しいウィンドウで開く(&N)\tCtrl+Enter");
-        if (node) {
-            AppendMenuW(menu, canRename(pane, node) ? MF_STRING : MF_GRAYED,
-                        RENAME_ITEM, L"名前の変更(&M)\tF2");
-            TreeView_SelectDropTarget(tree, node);
-            BOOL expanded = TreeView_GetItemState(tree, node, TVIS_EXPANDED);
-            AppendMenuW(menu, MF_STRING, TOGGLE, expanded ? L"折りたたむ(&E)" : L"展開(&E)");
-        }
-    } else {
-        BOOL canGoUp = currentNode && TreeView_GetParent(tree, currentNode);
-        if (pane == list) {
-            addViewItems(menu);
-            AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
-        }
-        addHistoryItems(menu);
-        AppendMenuW(menu, canGoUp ? MF_STRING : MF_GRAYED, UP, L"上の階層へ(&U)\tAlt+↑");
-        AppendMenuW(menu, MF_STRING, REFRESH, L"最新の情報に更新(&R)\tF5");
-    }
-    if (path[0]) {
-        AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
-        BOOL editable = pane == list && current[0] && row >= 0;
-        if (editable || destination) {
-            addEditItems(menu, editable, destination);
-            if (editable && !canRename(list, NULL))
-                EnableMenuItem(menu, RENAME_ITEM, MF_BYCOMMAND | MF_GRAYED);
-            AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
-        }
-        AppendMenuW(menu, MF_STRING, COPY_PATH, L"パスをコピー(&A)");
-        AppendMenuW(menu, MF_STRING, PROPERTIES, L"プロパティ(&P)");
-    }
-    UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
-                                  screen.x, screen.y, 0, window, NULL);
-    DestroyMenu(menu);
+    CommandTarget target = { pane, node, row, path, destination };
+    MenuState state = menuState(&target);
+    PopupContext popup = {
+        .expanded = node && TreeView_GetItemState(tree, node, TVIS_EXPANDED),
+        .hasPath = path[0] != 0,
+        .showPaste = destination != NULL
+    };
+    if (pane == tree)
+        popup.target = node ? MENU_TREE_ITEM : MENU_TREE_BACKGROUND;
+    else if (row < 0)
+        popup.target = MENU_LIST_BACKGROUND;
+    else
+        popup.target = rows[row].entry->folder ? MENU_FOLDER : MENU_FILE;
+
+    if (node) TreeView_SelectDropTarget(tree, node);
+    UINT command = showContextMenu(window, screen, &state, &popup);
     if (node) TreeView_SelectDropTarget(tree, NULL);
-    switch (command) {
-    case OPEN:
-    case OPEN_NEW: {
-        BOOL separate = command == OPEN_NEW || (GetKeyState(VK_CONTROL) & 0x8000);
-        if (!node) openSelection(row, separate);
-        else if (separate) launchTreeNode(node);
-        else openNode(node);
-        break;
-    }
-    case RENAME_ITEM: beginRename(pane, node); break;
-    case TOGGLE: TreeView_Expand(tree, node, TVE_TOGGLE); break;
-    case CMD_VIEW_DETAILS: case CMD_VIEW_ICONS: case CMD_VIEW_LIST:
-    case HISTORY_BACK: case HISTORY_FORWARD:
-    case UP:
-    case REFRESH: SendMessageW(window, WM_COMMAND, command, 0); break;
-    case FILE_CUT: case FILE_COPY: case FILE_PASTE: case CMD_DELETE:
-        editFiles(command, destination);
-        break;
-    case COPY_PATH: if (path[0]) copyPath(path); break;
-    case PROPERTIES: {
-        SHELLEXECUTEINFOW info = { .cbSize = sizeof info, .hwnd = window,
-            .fMask = SEE_MASK_INVOKEIDLIST | SEE_MASK_FLAG_NO_UI,
-            .lpVerb = L"properties", .lpFile = path, .nShow = SW_SHOWNORMAL };
-        if (!ShellExecuteExW(&info)) report(path, GetLastError());
-        break;
-    }
-    }
+    if (command) executeCommand(command, &target);
 }
 
 static const WCHAR *entryName(int row)
@@ -1043,29 +986,6 @@ static void layout(void)
     int left = split + px(5);
     MoveWindow(tree, 0, 0, split, height, TRUE);
     MoveWindow(list, left, 0, max(0, rc.right - left), height, TRUE);
-}
-
-static HMENU makeMenu(void)
-{
-    HMENU menu = CreateMenu(), file = CreatePopupMenu(), view = CreatePopupMenu();
-    AppendMenuW(file, MF_STRING, OPEN, L"開く(&O)\tEnter");
-    AppendMenuW(file, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(file, MF_STRING, QUIT, L"終了(&X)\tAlt+F4");
-    viewMenu = view;
-    addViewItems(view);
-    AppendMenuW(view, MF_SEPARATOR, 0, NULL);
-    addHistoryItems(view);
-    AppendMenuW(view, MF_STRING, UP, L"上の階層へ(&U)\tAlt+↑");
-    AppendMenuW(view, MF_STRING, REFRESH, L"最新の情報に更新(&R)\tF5");
-    AppendMenuW(view, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(view, MF_STRING, FOCUS_TREE, L"フォルダーツリー(&T)\tCtrl+1");
-    AppendMenuW(view, MF_STRING, FOCUS_LIST, L"ファイル一覧(&L)\tCtrl+2");
-    AppendMenuW(menu, MF_POPUP, (UINT_PTR)file, L"ファイル(&F)");
-    HMENU edit = CreatePopupMenu();
-    addEditItems(edit, TRUE, current);
-    AppendMenuW(menu, MF_POPUP, (UINT_PTR)edit, L"編集(&E)");
-    AppendMenuW(menu, MF_POPUP, (UINT_PTR)view, L"表示(&V)");
-    return menu;
 }
 
 /* Resolve the requested folder through the tree without selecting intermediate rows. */
@@ -1202,6 +1122,50 @@ static BOOL createControls(HINSTANCE instance)
     return TRUE;
 }
 
+static void executeCommand(UINT command, const CommandTarget *target)
+{
+    switch (command) {
+    case CMD_VIEW_DETAILS: case CMD_VIEW_ICONS: case CMD_VIEW_LIST:
+        changeView(command);
+        break;
+    case FILE_CUT: case FILE_COPY: case FILE_PASTE: case CMD_DELETE:
+        editFiles(command, target->destination);
+        break;
+    case RENAME_ITEM: beginRename(target->pane, target->node); break;
+    case OPEN:
+    case OPEN_NEW: {
+        BOOL separate = command == OPEN_NEW || (GetKeyState(VK_CONTROL) & 0x8000);
+        if (target->pane == tree) {
+            if (separate) launchTreeNode(target->node);
+            else openNode(target->node);
+        } else openSelection(target->row, separate);
+        break;
+    }
+    case TOGGLE: TreeView_Expand(tree, target->node, TVE_TOGGLE); break;
+    case COPY_PATH:
+        if (target->path && target->path[0]) copyPath(target->path);
+        break;
+    case PROPERTIES: {
+        if (!target->path || !target->path[0]) break;
+        SHELLEXECUTEINFOW info = { .cbSize = sizeof info, .hwnd = window,
+            .fMask = SEE_MASK_INVOKEIDLIST | SEE_MASK_FLAG_NO_UI,
+            .lpVerb = L"properties", .lpFile = target->path, .nShow = SW_SHOWNORMAL };
+        if (!ShellExecuteExW(&info)) report(target->path, GetLastError());
+        break;
+    }
+    case HISTORY_BACK: case HISTORY_FORWARD:
+        historyMove(&history, command == HISTORY_BACK ? -1 : 1, visitHistory);
+        break;
+    case UP:
+        if (currentNode) openNode(TreeView_GetParent(tree, currentNode));
+        break;
+    case REFRESH: if (currentNode) navigate(currentNode, TRUE); break;
+    case FOCUS_TREE: SetFocus(tree); break;
+    case FOCUS_LIST: SetFocus(list); break;
+    case QUIT: DestroyWindow(window); break;
+    }
+}
+
 static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg) {
@@ -1254,50 +1218,16 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     case WM_NOTIFY:
         return notify((NMHDR *)lp);
-    case WM_INITMENU:
+    case WM_INITMENU: {
         if ((HMENU)wp != GetMenu(hwnd)) break;
-        for (UINT id = FILE_CUT; id <= CMD_DELETE; ++id) {
-            BOOL enabled = id == FILE_PASTE ? canPaste(current) :
-                           current[0] && GetFocus() == list && ListView_GetSelectedCount(list);
-            EnableMenuItem((HMENU)wp, id, MF_BYCOMMAND | (enabled ? MF_ENABLED : MF_GRAYED));
-        }
-        EnableMenuItem((HMENU)wp, RENAME_ITEM, MF_BYCOMMAND |
-                       (canRename(GetFocus(), TreeView_GetSelection(tree)) ? MF_ENABLED : MF_GRAYED));
-        EnableMenuItem((HMENU)wp, OPEN, MF_BYCOMMAND |
-                       ((GetFocus() == tree ? TreeView_GetSelection(tree) != NULL :
-                         ListView_GetSelectedCount(list) != 0) ? MF_ENABLED : MF_GRAYED));
+        CommandTarget target = focusedTarget();
+        MenuState state = menuState(&target);
+        updateMenuBar((HMENU)wp, &state);
         return 0;
+    }
     case WM_COMMAND: {
-        HTREEITEM node = TreeView_GetSelection(tree);
-        switch (LOWORD(wp)) {
-        case CMD_VIEW_DETAILS: case CMD_VIEW_ICONS: case CMD_VIEW_LIST:
-            changeView(LOWORD(wp));
-            break;
-        case FILE_CUT: case FILE_COPY: case FILE_PASTE: case CMD_DELETE:
-            editFiles(LOWORD(wp), current);
-            break;
-        case RENAME_ITEM: beginRename(GetFocus(), node); break;
-        case OPEN:
-        case OPEN_NEW: {
-            BOOL separate = LOWORD(wp) == OPEN_NEW || (GetKeyState(VK_CONTROL) & 0x8000);
-            if (GetFocus() == tree) {
-                if (separate) launchTreeNode(node);
-                else openNode(node);
-            } else openSelection(-1, separate);
-            break;
-        }
-        case HISTORY_BACK: case HISTORY_FORWARD:
-            historyMove(&history, LOWORD(wp) == HISTORY_BACK ? -1 : 1, visitHistory);
-            updateHistoryMenu(viewMenu);
-            break;
-        case UP:
-            if (currentNode) openNode(TreeView_GetParent(tree, currentNode));
-            break;
-        case REFRESH: if (currentNode) navigate(currentNode, TRUE); break;
-        case FOCUS_TREE: SetFocus(tree); break;
-        case FOCUS_LIST: SetFocus(list); break;
-        case QUIT: DestroyWindow(hwnd); break;
-        }
+        CommandTarget target = focusedTarget();
+        executeCommand(LOWORD(wp), &target);
         return 0;
     }
     case WM_DESTROY:
@@ -1327,23 +1257,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR cmd, int show)
         .hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1) };
     if (!RegisterClassExW(&cls)) return 1;
     HWND mainWindow = CreateWindowW(cls.lpszClassName, L"filer", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-        CW_USEDEFAULT, CW_USEDEFAULT, px(1020), px(660), NULL, makeMenu(), instance, NULL);
+        CW_USEDEFAULT, CW_USEDEFAULT, px(1020), px(660), NULL, createMenuBar(), instance, NULL);
     if (!mainWindow) return 1;
     ShowWindow(mainWindow, show);
     UpdateWindow(mainWindow);
-    ACCEL keys[] = {
-        { FVIRTKEY | FCONTROL, VK_RETURN, OPEN_NEW },
-        { FVIRTKEY, VK_F2, RENAME_ITEM },
-        { FVIRTKEY | FCONTROL, 'C', FILE_COPY }, { FVIRTKEY | FCONTROL, 'X', FILE_CUT },
-        { FVIRTKEY | FCONTROL, 'V', FILE_PASTE },
-        { FVIRTKEY, VK_DELETE, CMD_DELETE }, { FVIRTKEY | FSHIFT, VK_DELETE, CMD_DELETE },
-        { FVIRTKEY, VK_BACK, HISTORY_BACK },
-        { FVIRTKEY | FALT, VK_LEFT, HISTORY_BACK },
-        { FVIRTKEY | FALT, VK_RIGHT, HISTORY_FORWARD },
-        { FVIRTKEY, VK_F5, REFRESH }, { FVIRTKEY | FALT, VK_UP, UP },
-        { FVIRTKEY | FCONTROL, '1', FOCUS_TREE }, { FVIRTKEY | FCONTROL, '2', FOCUS_LIST }
-    };
-    HACCEL accel = CreateAcceleratorTableW(keys, ARRAYSIZE(keys));
+    HACCEL accel = createAccelerators();
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
         if (msg.hwnd == list && (msg.message == WM_LBUTTONDOWN || msg.message == WM_LBUTTONDBLCLK)
