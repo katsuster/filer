@@ -6,6 +6,33 @@
 #include <shlwapi.h>
 #include <stdlib.h>
 #include "fileops.h"
+#include "selection.h"
+
+DWORD createNewItem(const WCHAR *base, BOOL folder, WCHAR *path)
+{
+    if (!*base) return ERROR_PATH_NOT_FOUND;
+    // Create atomically so a concurrent creator can never be overwritten.
+    for (unsigned number = 1; number; ++number) {
+        if (!newItemPath(path, base, folder, number)) return ERROR_FILENAME_EXCED_RANGE;
+        if (folder) {
+            if (CreateDirectoryW(path, NULL)) return ERROR_SUCCESS;
+        } else {
+            HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_NEW,
+                                      FILE_ATTRIBUTE_NORMAL, NULL);
+            if (file != INVALID_HANDLE_VALUE) {
+                CloseHandle(file);
+                return ERROR_SUCCESS;
+            }
+        }
+        DWORD error = GetLastError();
+        if (error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS) continue;
+        // Opening an existing directory as a file can report access denied.
+        if (error == ERROR_ACCESS_DENIED && GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES)
+            continue;
+        return error;
+    }
+    return ERROR_ALREADY_EXISTS;
+}
 
 /* CF_HDROP uses a double-NUL-terminated list of absolute paths. */
 HRESULT putFiles(HWND owner, const WCHAR *paths, size_t chars, BOOL cut)

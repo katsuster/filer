@@ -26,6 +26,16 @@ bool joinPath(wchar_t *out, const wchar_t *base, const wchar_t *name)
     return true;
 }
 
+bool newItemPath(wchar_t *out, const wchar_t *base, bool folder, unsigned number)
+{
+    if (!*base || !number) return false;
+    const wchar_t *label = folder ? L"新しいフォルダー" : L"新しいファイル";
+    if (number == 1) return joinPath(out, base, label);
+    wchar_t name[PATH_CAPACITY];
+    int n = swprintf(name, PATH_CAPACITY, L"%ls (%u)", label, number);
+    return n > 0 && n < PATH_CAPACITY && joinPath(out, base, name);
+}
+
 uint64_t selectedBytes(NextSelected next)
 {
     uint64_t total = 0;

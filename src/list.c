@@ -326,15 +326,16 @@ static BOOL finishListRename(const LVITEMW *item)
     return TRUE;
 }
 
-void listSelectName(const WCHAR *name)
+BOOL listSelectName(const WCHAR *name)
 {
     for (int i = 0; i < count; ++i) {
         if (wcscmp(rows[i].entry->name, name)) continue;
         ListView_SetItemState(list, i, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
         ListView_SetSelectionMark(list, i);
         ListView_EnsureVisible(list, i, FALSE);
-        break;
+        return TRUE;
     }
+    return FALSE;
 }
 
 void changeView(UINT mode)

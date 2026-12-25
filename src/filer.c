@@ -249,6 +249,19 @@ static void editFiles(UINT command, const WCHAR *destination)
         SendMessageW(window, WM_COMMAND, REFRESH, 0);
 }
 
+static void createItem(BOOL folder)
+{
+    if (!currentNode || !current[0]) return;
+    WCHAR path[MAX_PATH];
+    DWORD error = createNewItem(current, folder, path);
+    if (error) {
+        report(current, error);
+        return;
+    }
+    if (navigate(currentNode, TRUE) && listSelectName(PathFindFileNameW(path)))
+        listBeginRename();
+}
+
 #define WM_RESELECT_RENAMED (WM_APP + 2)
 static WCHAR renamedFolder[MAX_PATH], renamedName[MAX_PATH];
 
@@ -331,6 +344,7 @@ static MenuState menuState(const CommandTarget *target)
         .canForward = historyCanMove(&history, 1),
         .canGoUp = currentNode && TreeView_GetParent(tree, currentNode),
         .canOpen = target->node || listSelection,
+        .canCreate = current[0] != 0,
         .canEdit = current[0] && listSelection,
         .canRename = canRename(target->pane, target->node),
         .canPaste = canPaste(target->destination)
@@ -484,6 +498,9 @@ static BOOL createControls(HINSTANCE instance)
 static void executeCommand(UINT command, const CommandTarget *target)
 {
     switch (command) {
+    case NEW_FOLDER: case NEW_FILE:
+        createItem(command == NEW_FOLDER);
+        break;
     case CMD_VIEW_DETAILS: case CMD_VIEW_ICONS: case CMD_VIEW_LIST:
         changeView(command);
         break;

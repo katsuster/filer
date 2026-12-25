@@ -1,5 +1,7 @@
 #include "menu.h"
 
+enum { FILE_MENU_INDEX = 0, NEW_MENU_INDEX = 0, VIEW_MENU_INDEX = 2 };
+
 static void enableCommand(HMENU menu, UINT command, BOOL enabled)
 {
     EnableMenuItem(menu, command, MF_BYCOMMAND | (enabled ? MF_ENABLED : MF_GRAYED));
@@ -20,6 +22,16 @@ static void addEditItems(HMENU menu, BOOL selection, PasteMode paste)
         AppendMenuW(menu, MF_STRING, CMD_DELETE, L"削除(&D)\tDel");
         AppendMenuW(menu, MF_STRING, RENAME_ITEM, L"名前の変更(&M)\tF2");
     }
+}
+
+static void addNewMenu(HMENU menu)
+{
+    HMENU items = CreatePopupMenu();
+    if (!items) return;
+    AppendMenuW(items, MF_STRING, NEW_FOLDER, L"フォルダー(&F)");
+    AppendMenuW(items, MF_STRING, NEW_FILE, L"空のファイル(&E)");
+    if (!AppendMenuW(menu, MF_POPUP, (UINT_PTR)items, L"新規作成(&N)"))
+        DestroyMenu(items);
 }
 
 static void addViewItems(HMENU menu)
@@ -52,6 +64,7 @@ HMENU createMenuBar(void)
     HMENU edit = CreatePopupMenu();
     HMENU view = CreatePopupMenu();
 
+    addNewMenu(file);
     AppendMenuW(file, MF_STRING, OPEN, L"開く(&O)\tEnter");
     AppendMenuW(file, MF_SEPARATOR, 0, NULL);
     AppendMenuW(file, MF_STRING, QUIT, L"終了(&X)\tAlt+F4");
@@ -76,7 +89,8 @@ void updateMenuBar(HMENU bar, const MenuState *state)
     enableCommand(bar, FILE_PASTE, state->canPaste);
     enableCommand(bar, CMD_DELETE, state->canEdit);
     enableCommand(bar, RENAME_ITEM, state->canRename);
-    enum { VIEW_MENU_INDEX = 2 };
+    EnableMenuItem(GetSubMenu(bar, FILE_MENU_INDEX), NEW_MENU_INDEX,
+                   MF_BYPOSITION | (state->canCreate ? MF_ENABLED : MF_GRAYED));
     updateViewItems(GetSubMenu(bar, VIEW_MENU_INDEX), state);
 }
 
@@ -108,6 +122,10 @@ UINT showContextMenu(HWND owner, POINT screen, const MenuState *state, const Pop
             if (context->showPaste)
                 paste = target == MENU_LIST_BACKGROUND ? PASTE_HERE : PASTE_INTO_FOLDER;
             addEditItems(menu, state->canEdit, paste);
+            AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+        }
+        if (target == MENU_LIST_BACKGROUND && state->canCreate) {
+            addNewMenu(menu);
             AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
         }
         AppendMenuW(menu, MF_STRING, COPY_PATH, L"パスをコピー(&A)");

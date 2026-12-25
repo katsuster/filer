@@ -16,7 +16,7 @@ bool nextSelected(int *row, SelectedItem *item);
 void openSelection(int index, bool separate);
 BOOL listCanRename(void);
 void listBeginRename(void);
-void listSelectName(const WCHAR *name);
+BOOL listSelectName(const WCHAR *name);
 int listContextRow(POINT point, BOOL keyboard, RECT *rect);
 BOOL handleListClick(const MSG *msg);
 LRESULT listNotify(NMHDR *hdr);

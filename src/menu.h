@@ -5,7 +5,7 @@
 
 enum {
     OPEN = 101, UP, REFRESH, QUIT, FOCUS_TREE, FOCUS_LIST, RENAME_ITEM, OPEN_NEW,
-    HISTORY_BACK, HISTORY_FORWARD,
+    HISTORY_BACK, HISTORY_FORWARD, NEW_FOLDER, NEW_FILE,
     COPY_PATH = 201, PROPERTIES, TOGGLE,
     FILE_CUT = 301, FILE_COPY, FILE_PASTE, CMD_DELETE,
     CMD_VIEW_ICONS = 401, CMD_VIEW_LIST, CMD_VIEW_DETAILS
@@ -14,7 +14,7 @@ enum {
 typedef struct {
     UINT viewMode;
     BOOL canBack, canForward, canGoUp;
-    BOOL canOpen, canEdit, canRename, canPaste;
+    BOOL canOpen, canCreate, canEdit, canRename, canPaste;
 } MenuState;
 
 typedef enum {

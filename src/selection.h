@@ -19,6 +19,7 @@ typedef bool (*NextSelected)(int *row, SelectedItem *item);
 bool validItemName(const wchar_t *name);
 int findPrefix(const wchar_t *prefix, int start, int count, const wchar_t *(*nameAt)(int));
 bool joinPath(wchar_t *out, const wchar_t *base, const wchar_t *name);
+bool newItemPath(wchar_t *out, const wchar_t *base, bool folder, unsigned number);
 uint64_t selectedBytes(NextSelected next);
 /* Returns the number of characters including both final NULs, or zero on error. */
 size_t selectedPaths(wchar_t *out, size_t capacity, const wchar_t *base,
