@@ -1,0 +1,23 @@
+#ifndef FILER_TREE_H
+#define FILER_TREE_H
+
+#include "directory.h"
+#include <commctrl.h>
+
+#define COMPUTER_LABEL L"マイコンピュータ"
+
+HWND createTree(HWND owner, HINSTANCE instance, HIMAGELIST images, int icon);
+HTREEITEM loadTreeRoots(void);
+HTREEITEM treeComputer(void);
+void nodeName(HTREEITEM node, WCHAR *name);
+BOOL nodePath(HTREEITEM node, WCHAR *path);
+void populateTree(HTREEITEM node, Entry *items, int n);
+HTREEITEM findFolderNode(const WCHAR *path);
+HTREEITEM findChildNode(HTREEITEM parent, const WCHAR *child, Entry *items, int n);
+BOOL treeCanRename(HTREEITEM node);
+void treeBeginRename(HTREEITEM node);
+HTREEITEM treeContextNode(POINT point, BOOL keyboard, RECT *rect);
+HTREEITEM treeItemAt(POINT point);
+LRESULT treeNotify(NMHDR *hdr);
+
+#endif

@@ -1,0 +1,244 @@
+#define _UNICODE
+#define _WIN32_WINNT 0x0601
+#include "tree.h"
+#include <windowsx.h>
+#include <shlobj.h>
+#include <stdlib.h>
+#include "selection.h"
+#include "filer.h"
+
+static HWND tree;
+static int folderIcon;
+static HTREEITEM desktopNode, computerNode;
+static WCHAR desktopPath[MAX_PATH];
+
+HWND createTree(HWND owner, HINSTANCE instance, HIMAGELIST images, int icon)
+{
+    folderIcon = icon;
+    DWORD style = WS_VISIBLE | WS_CHILD;
+    tree = CreateWindowExW(0, WC_TREEVIEWW, NULL, style | WS_TABSTOP | TVS_HASLINES |
+        TVS_EDITLABELS | TVS_LINESATROOT | TVS_HASBUTTONS | TVS_SHOWSELALWAYS, 0,0,0,0, owner, (HMENU)1, instance, NULL);
+    if (tree) TreeView_SetImageList(tree, images, TVSIL_NORMAL);
+    return tree;
+}
+
+HTREEITEM treeComputer(void)
+{
+    return computerNode;
+}
+
+void nodeName(HTREEITEM node, WCHAR *name)
+{
+    TVITEMW item = { .mask = TVIF_TEXT, .hItem = node,
+                     .pszText = name, .cchTextMax = MAX_PATH };
+    name[0] = 0;
+    TreeView_GetItem(tree, &item);
+}
+
+BOOL nodePath(HTREEITEM node, WCHAR *path)
+{
+    if (!node || node == computerNode) return FALSE;
+    if (node == desktopNode) {
+        wcscpy(path, desktopPath);
+        return TRUE;
+    }
+    WCHAR name[MAX_PATH], base[MAX_PATH];
+    HTREEITEM parent = TreeView_GetParent(tree, node);
+    nodeName(node, name);
+    if (parent == computerNode) { wcscpy(path, name); return TRUE; }
+    return nodePath(parent, base) && joinPath(path, base, name);
+}
+
+static HTREEITEM addNode(HTREEITEM parent, WCHAR *name, int icon)
+{
+    TVINSERTSTRUCTW ins = { .hParent = parent, .hInsertAfter = TVI_FIRST };
+    ins.item.mask = TVIF_TEXT | TVIF_CHILDREN | TVIF_IMAGE | TVIF_SELECTEDIMAGE;
+    ins.item.pszText = name;
+    ins.item.cChildren = 1;
+    ins.item.iImage = ins.item.iSelectedImage = icon;
+    return TreeView_InsertItem(tree, &ins);
+}
+
+void populateTree(HTREEITEM node, Entry *items, int n)
+{
+    HTREEITEM child;
+    while ((child = TreeView_GetChild(tree, node))) TreeView_DeleteItem(tree, child);
+    int hasChildren = 0;
+    for (int i = n - 1; i >= 0; --i) {
+        if (!items[i].folder) continue;
+        addNode(node, items[i].name, items[i].icon);
+        hasChildren = 1;
+    }
+    TVITEMW item = { .mask = TVIF_CHILDREN, .hItem = node, .cChildren = hasChildren };
+    TreeView_SetItem(tree, &item);
+}
+
+static BOOL expandNode(HTREEITEM node)
+{
+    if (node == computerNode || TreeView_GetChild(tree, node)) return TRUE;
+    WCHAR path[MAX_PATH];
+    if (!nodePath(node, path)) { report(L"フォルダー", ERROR_FILENAME_EXCED_RANGE); return FALSE; }
+    Entry *items;
+    int n;
+    DWORD err = scanDirectory(path, TRUE, folderIcon, &items, &n);
+    if (err) { report(path, err); return FALSE; }
+    populateTree(node, items, n);
+    free(items);
+    return n > 0;
+}
+
+HTREEITEM findChildNode(HTREEITEM parent, const WCHAR *child, Entry *items, int n)
+{
+    // A previously expanded branch may predate the current listing.
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (attempt) populateTree(parent, items, n);
+        for (HTREEITEM c = TreeView_GetChild(tree, parent); c; c = TreeView_GetNextSibling(tree, c)) {
+            WCHAR name[MAX_PATH];
+            nodeName(c, name);
+            if (!wcscmp(name, child)) {
+                TreeView_Expand(tree, parent, TVE_EXPAND);
+                return c;
+            }
+        }
+    }
+    return NULL;
+}
+
+/* Resolve the requested folder through the tree without selecting intermediate rows. */
+HTREEITEM findFolderNode(const WCHAR *path)
+{
+    HTREEITEM node = computerNode;
+    const WCHAR *part = path;
+    size_t desktopLen = wcslen(desktopPath);
+    if (desktopNode && desktopLen && !_wcsnicmp(path, desktopPath, desktopLen) &&
+        (!path[desktopLen] || path[desktopLen] == L'\\' || desktopPath[desktopLen - 1] == L'\\')) {
+        node = desktopNode;
+        part += desktopLen;
+        if (*part == L'\\') ++part;
+    }
+    while (*part) {
+        const WCHAR *end = wcschr(part, L'\\');
+        size_t n = end ? (size_t)(end - part) : wcslen(part);
+        if (node == computerNode && end) ++n; // Drive labels include the backslash.
+        TreeView_Expand(tree, node, TVE_EXPAND);
+        HTREEITEM match = NULL;
+        for (HTREEITEM c = TreeView_GetChild(tree, node); c; c = TreeView_GetNextSibling(tree, c)) {
+            WCHAR name[MAX_PATH];
+            nodeName(c, name);
+            if (wcslen(name) != n || _wcsnicmp(name, part, n)) continue;
+            match = c;
+            if (!wcsncmp(name, part, n)) break;
+        }
+        if (!match) return NULL;
+        node = match;
+        if (!end) break;
+        part = end + 1;
+    }
+    return node;
+}
+
+HTREEITEM loadTreeRoots(void)
+{
+    WCHAR cwd[MAX_PATH];
+    DWORD len = GetCurrentDirectoryW(MAX_PATH, cwd);
+    if (!len || len >= MAX_PATH || cwd[1] != L':') wcscpy(cwd, L"C:\\");
+    SHSTOCKICONINFO stock = { .cbSize = sizeof stock };
+    int icon = folderIcon;
+    if (SUCCEEDED(SHGetStockIconInfo(SIID_DESKTOPPC, SHGSI_SYSICONINDEX | SHGSI_SMALLICON, &stock)))
+        icon = stock.iSysImageIndex;
+    computerNode = addNode(TVI_ROOT, COMPUTER_LABEL, icon);
+    HTREEITEM start = NULL;
+    Entry *drives;
+    int n;
+    if (computerNode && !scanDrives(&drives, &n)) {
+        populateTree(computerNode, drives, n);
+        free(drives);
+        TreeView_Expand(tree, computerNode, TVE_EXPAND);
+        for (HTREEITEM drive = TreeView_GetChild(tree, computerNode); drive;
+             drive = TreeView_GetNextSibling(tree, drive)) {
+            WCHAR root[MAX_PATH];
+            nodeName(drive, root);
+            if (!start || !_wcsnicmp(root, cwd, 3)) start = drive;
+        }
+    }
+    // addNode inserts at the top. Keep the initial drive selection unchanged.
+    if (SHGetFolderPathW(NULL, CSIDL_DESKTOPDIRECTORY, NULL, SHGFP_TYPE_CURRENT,
+                         desktopPath) == S_OK && desktopPath[0]) {
+        SHFILEINFOW info = {0};
+        int icon = folderIcon;
+        if (SHGetFileInfoW(desktopPath, 0, &info, sizeof info, SHGFI_SYSICONINDEX | SHGFI_SMALLICON))
+            icon = info.iIcon;
+        desktopNode = addNode(TVI_ROOT, L"デスクトップ", icon);
+        if (!start) start = desktopNode;
+    }
+    if (!start) start = computerNode;
+    return start;
+}
+
+BOOL treeCanRename(HTREEITEM node)
+{
+    HTREEITEM parent = node ? TreeView_GetParent(tree, node) : NULL;
+    return parent && parent != computerNode;
+}
+
+void treeBeginRename(HTREEITEM node)
+{
+    if (!treeCanRename(node)) return;
+    SetFocus(tree);
+    TreeView_SelectItem(tree, node);
+    if (TreeView_GetSelection(tree) == node) TreeView_EditLabel(tree, node);
+}
+
+static BOOL finishTreeRename(const TVITEMW *item)
+{
+    HTREEITEM parent = TreeView_GetParent(tree, item->hItem);
+    if (!parent || parent == computerNode || !item->pszText || item->hItem != TreeView_GetSelection(tree)) return FALSE;
+    WCHAR base[MAX_PATH], oldName[MAX_PATH];
+    nodeName(item->hItem, oldName);
+    if (!nodePath(parent, base) || !renameItem(base, oldName, item->pszText)) return FALSE;
+    treeRenamed(item->hItem, base, item->pszText);
+    return TRUE;
+}
+
+HTREEITEM treeContextNode(POINT point, BOOL keyboard, RECT *rect)
+{
+    if (keyboard) {
+        HTREEITEM node = TreeView_GetSelection(tree);
+        if (node) {
+            TreeView_EnsureVisible(tree, node);
+            TreeView_GetItemRect(tree, node, rect, TRUE);
+        }
+        return node;
+    }
+    TVHITTESTINFO hit = { .pt = point };
+    TreeView_HitTest(tree, &hit);
+    return (hit.flags & (TVHT_ONITEM | TVHT_ONITEMRIGHT | TVHT_ONITEMBUTTON)) ? hit.hItem : NULL;
+}
+
+HTREEITEM treeItemAt(POINT point)
+{
+    TVHITTESTINFO hit = { .pt = point };
+    TreeView_HitTest(tree, &hit);
+    return (hit.flags & TVHT_ONITEM) ? hit.hItem : NULL;
+}
+
+LRESULT treeNotify(NMHDR *hdr)
+{
+    if (hdr->code == TVN_BEGINLABELEDITW)
+        return !treeCanRename(((NMTVDISPINFOW *)hdr)->item.hItem);
+    if (hdr->code == TVN_ENDLABELEDITW)
+        return finishTreeRename(&((NMTVDISPINFOW *)hdr)->item);
+    // NM_CLICK also fires on a row already highlighted by the keyboard.
+    if (hdr->code == NM_CLICK) {
+        DWORD pos = GetMessagePos();
+        POINT point = { GET_X_LPARAM(pos), GET_Y_LPARAM(pos) };
+        ScreenToClient(tree, &point);
+        HTREEITEM node = treeItemAt(point);
+        if (node) openNode(node);
+        return 0;
+    }
+    NMTREEVIEWW *event = (NMTREEVIEWW *)hdr;
+    if (hdr->code == TVN_ITEMEXPANDINGW && event->action == TVE_EXPAND)
+        return !expandNode(event->itemNew.hItem);
+    return 0;
+}
