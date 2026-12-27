@@ -395,6 +395,11 @@ LRESULT treeNotify(NMHDR *hdr)
         return 0;
     }
     NMTREEVIEWW *event = (NMTREEVIEWW *)hdr;
+    if (hdr->code == TVN_BEGINDRAGW || hdr->code == TVN_BEGINRDRAGW) {
+        if (treeIsRegularFolder(event->itemNew.hItem))
+            dragTreeNode(event->itemNew.hItem, event->ptDrag, hdr->code == TVN_BEGINRDRAGW);
+        return 0;
+    }
     if (hdr->code == TVN_ITEMEXPANDINGW && event->action == TVE_EXPAND)
         return !expandNode(event->itemNew.hItem);
     return 0;

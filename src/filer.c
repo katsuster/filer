@@ -380,10 +380,11 @@ static void editFiles(UINT command, const CommandTarget *target)
     }
 }
 
+static BOOL dragActive;
+
 void dragSelection(POINT origin, BOOL rightButton)
 {
-    static BOOL active;
-    if (active || !current[0]) return;
+    if (dragActive || !current[0]) return;
     int n = ListView_GetSelectedCount(list);
     if (!n) return;
     size_t capacity = (size_t)n * MAX_PATH + 1;
@@ -398,14 +399,45 @@ void dragSelection(POINT origin, BOOL rightButton)
     WCHAR folder[MAX_PATH];
     wcscpy(folder, current);
     BOOL moved = FALSE;
-    active = TRUE;
+    dragActive = TRUE;
     HRESULT hr = dragFiles(window, list, origin, folder, paths, n, rightButton, &moved);
-    active = FALSE;
+    dragActive = FALSE;
     free(paths);
     if (FAILED(hr) && !isCancelled(hr))
         report(L"ファイル操作に失敗しました。", (DWORD)hr);
-    if (moved && currentNode && !wcscmp(current, folder))
+    if (moved) {
+        treeUpdateRecycleIcon();
+        if (currentNode && !wcscmp(current, folder))
+            navigate(currentNode, RELOAD_FOLDER);
+    }
+}
+
+void dragTreeNode(HTREEITEM node, POINT origin, BOOL rightButton)
+{
+    if (dragActive || !treeIsRegularFolder(node)) return;
+    WCHAR path[MAX_PATH + 1] = {0}, parent[MAX_PATH];
+    if (!nodePath(node, path)) { report(L"フォルダー", ERROR_FILENAME_EXCED_RANGE); return; }
+    wcscpy(parent, path);
+    PathRemoveFileSpecW(parent);
+    BOOL moved = FALSE;
+    dragActive = TRUE;
+    HRESULT hr = dragFiles(window, tree, origin, parent, path, 1, rightButton, &moved);
+    dragActive = FALSE;
+    if (FAILED(hr) && !isCancelled(hr))
+        report(L"ファイル操作に失敗しました。", (DWORD)hr);
+    if (!moved) return;
+    treeUpdateRecycleIcon();
+    if (current[0] && PathIsPrefixW(path, current) &&
+        GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) {
+        DWORD error = GetLastError();
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
+            if (!openNode(findFolderNode(parent))) openNode(treeComputer());
+        }
+    }
+    if (currentNode && current[0] && !_wcsicmp(parent, current))
         navigate(currentNode, RELOAD_FOLDER);
+    else
+        refreshTreeFolder(NULL, parent, currentNode);
 }
 
 static void createItem(BOOL folder)

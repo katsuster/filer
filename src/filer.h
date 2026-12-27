@@ -15,6 +15,7 @@ BOOL renameItem(const WCHAR *base, const WCHAR *oldName, const WCHAR *name);
 void treeRenamed(HTREEITEM node, const WCHAR *base, const WCHAR *name);
 void listRenamed(const WCHAR *name);
 void dragSelection(POINT origin, BOOL rightButton);
+void dragTreeNode(HTREEITEM node, POINT origin, BOOL rightButton);
 void requestStatusUpdate(void);
 
 #endif
