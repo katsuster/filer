@@ -299,7 +299,7 @@ static void display(LVITEMW *item)
     switch (item->iSubItem) {
     case COL_NAME: text = e->name; break;
     case COL_MODIFIED: {
-        if (showingDrives) break;
+        if (showingDrives || (!e->modified.dwLowDateTime && !e->modified.dwHighDateTime)) break;
         FILETIME local;
         SYSTEMTIME t;
         if (FileTimeToLocalFileTime(&e->modified, &local) && FileTimeToSystemTime(&local, &t))

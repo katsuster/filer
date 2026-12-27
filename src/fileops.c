@@ -810,9 +810,19 @@ DWORD scanRecycleBin(int folderIcon, Entry **result, int *length)
             e->modified = fd.ftLastWriteTime;
             e->size = ((ULONGLONG)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
         } else {
-            SFGAOF attrs = SFGAO_FOLDER;
-            if (SUCCEEDED(IShellFolder_GetAttributesOf(bin, 1, (PCUITEMID_CHILD_ARRAY)&child, &attrs)))
-                e->folder = !!(attrs & SFGAO_FOLDER);
+            WCHAR realPath[MAX_PATH] = L"";
+            WIN32_FILE_ATTRIBUTE_DATA attr = {0};
+            if (SUCCEEDED(IShellFolder_GetDisplayNameOf(bin, child, SHGDN_FORPARSING, &str)) &&
+                SUCCEEDED(StrRetToBufW(&str, child, realPath, ARRAYSIZE(realPath))) &&
+                GetFileAttributesExW(realPath, GetFileExInfoStandard, &attr)) {
+                e->folder = !!(attr.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
+                e->modified = attr.ftLastWriteTime;
+                e->size = ((ULONGLONG)attr.nFileSizeHigh << 32) | attr.nFileSizeLow;
+            } else {
+                SFGAOF attrs = SFGAO_FOLDER;
+                if (SUCCEEDED(IShellFolder_GetAttributesOf(bin, 1, (PCUITEMID_CHILD_ARRAY)&child, &attrs)))
+                    e->folder = !!(attrs & SFGAO_FOLDER);
+            }
         }
         e->icon = e->folder ? folderIcon : -1;
         PIDLIST_ABSOLUTE full = ILCombine(binPidl, child);
