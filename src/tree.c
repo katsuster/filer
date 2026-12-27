@@ -10,7 +10,7 @@
 
 static HWND tree;
 static int folderIcon;
-static HTREEITEM desktopNode, computerNode;
+static HTREEITEM desktopNode, computerNode, controlPanelNode;
 static WCHAR desktopPath[MAX_PATH];
 
 HWND createTree(HWND owner, HINSTANCE instance, HIMAGELIST images, int icon)
@@ -28,6 +28,11 @@ HTREEITEM treeComputer(void)
     return computerNode;
 }
 
+HTREEITEM treeControlPanel(void)
+{
+    return controlPanelNode;
+}
+
 void nodeName(HTREEITEM node, WCHAR *name)
 {
     TVITEMW item = { .mask = TVIF_TEXT, .hItem = node,
@@ -38,7 +43,7 @@ void nodeName(HTREEITEM node, WCHAR *name)
 
 BOOL nodePath(HTREEITEM node, WCHAR *path)
 {
-    if (!node || node == computerNode) return FALSE;
+    if (!node || node == computerNode || node == controlPanelNode) return FALSE;
     if (node == desktopNode) {
         wcscpy(path, desktopPath);
         return TRUE;
@@ -76,7 +81,7 @@ void populateTree(HTREEITEM node, Entry *items, int n)
 
 static BOOL expandNode(HTREEITEM node)
 {
-    if (node == computerNode || TreeView_GetChild(tree, node)) return TRUE;
+    if (node == computerNode || node == controlPanelNode || TreeView_GetChild(tree, node)) return TRUE;
     WCHAR path[MAX_PATH];
     if (!nodePath(node, path)) { report(L"フォルダー", ERROR_FILENAME_EXCED_RANGE); return FALSE; }
     Entry *items;
@@ -228,6 +233,20 @@ HTREEITEM loadTreeRoots(void)
         desktopNode = insertNode(TVI_ROOT, TVI_FIRST, L"デスクトップ", icon);
         if (!start) start = desktopNode;
     }
+    PIDLIST_ABSOLUTE controls = NULL;
+    int controlIcon = folderIcon;
+    if (SHGetSpecialFolderLocation(NULL, CSIDL_CONTROLS, &controls) == S_OK) {
+        SHFILEINFOW info = {0};
+        if (SHGetFileInfoW((LPCWSTR)controls, 0, &info, sizeof info,
+                           SHGFI_PIDL | SHGFI_SYSICONINDEX | SHGFI_SMALLICON))
+            controlIcon = info.iIcon;
+        CoTaskMemFree(controls);
+    }
+    controlPanelNode = insertNode(TVI_ROOT, TVI_LAST, CONTROL_PANEL_LABEL, controlIcon);
+    if (controlPanelNode) {
+        TVITEMW item = { .mask = TVIF_CHILDREN, .hItem = controlPanelNode, .cChildren = 0 };
+        TreeView_SetItem(tree, &item);
+    }
     if (!start) start = computerNode;
     return start;
 }
@@ -284,7 +303,7 @@ static HTREEITEM treeDropNode(POINT point)
     TVHITTESTINFO hit = { .pt = point };
     TreeView_HitTest(tree, &hit);
     HTREEITEM node = (hit.flags & (TVHT_ONITEM | TVHT_ONITEMRIGHT | TVHT_ONITEMBUTTON)) ? hit.hItem : NULL;
-    return node && node != computerNode ? node : NULL;
+    return node && node != computerNode && node != controlPanelNode ? node : NULL;
 }
 
 BOOL treeDropDestination(POINT point, WCHAR *path)

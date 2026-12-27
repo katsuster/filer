@@ -5,10 +5,12 @@
 #include <commctrl.h>
 
 #define COMPUTER_LABEL L"マイコンピュータ"
+#define CONTROL_PANEL_LABEL L"コントロール パネル"
 
 HWND createTree(HWND owner, HINSTANCE instance, HIMAGELIST images, int icon);
 HTREEITEM loadTreeRoots(void);
 HTREEITEM treeComputer(void);
+HTREEITEM treeControlPanel(void);
 void nodeName(HTREEITEM node, WCHAR *name);
 BOOL nodePath(HTREEITEM node, WCHAR *path);
 void populateTree(HTREEITEM node, Entry *items, int n);

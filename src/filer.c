@@ -113,8 +113,19 @@ static BOOL navigate(HTREEITEM node, Navigation action)
     return TRUE;
 }
 
+static void openControlPanel(void)
+{
+    SHELLEXECUTEINFOW info = { .cbSize = sizeof info, .hwnd = window,
+        .fMask = SEE_MASK_FLAG_NO_UI, .lpFile = L"control.exe", .nShow = SW_SHOWNORMAL };
+    if (!ShellExecuteExW(&info)) report(CONTROL_PANEL_LABEL, GetLastError());
+}
+
 BOOL openNode(HTREEITEM node)
 {
+    if (node == treeControlPanel()) {
+        openControlPanel();
+        return FALSE;
+    }
     if (!node || (node != currentNode && !navigate(node, VISIT_FOLDER))) return FALSE;
     if (TreeView_GetSelection(tree) != node) TreeView_SelectItem(tree, node);
     TreeView_EnsureVisible(tree, node);
@@ -151,7 +162,8 @@ static void launchTreeNode(HTREEITEM node)
 {
     WCHAR path[MAX_PATH];
     if (!node) return;
-    if (node == treeComputer()) launchFiler(NULL);
+    if (node == treeControlPanel()) openControlPanel();
+    else if (node == treeComputer()) launchFiler(NULL);
     else if (nodePath(node, path)) launchFiler(path);
     else report(L"フォルダー", ERROR_FILENAME_EXCED_RANGE);
 }
@@ -463,7 +475,7 @@ static void contextMenu(HWND pane, POINT screen)
         screen = (POINT){ max(0, rect.left) + px(12), rect.bottom ? rect.bottom : px(32) };
         ClientToScreen(pane, &screen);
     }
-    if (node && node == treeComputer()) {
+    if (node && (node == treeComputer() || node == treeControlPanel())) {
         path[0] = 0;
     } else if (node) {
         if (!nodePath(node, path)) { report(L"フォルダー", ERROR_FILENAME_EXCED_RANGE); return; }
@@ -492,7 +504,8 @@ static void contextMenu(HWND pane, POINT screen)
         .showPaste = destination != NULL
     };
     if (pane == tree)
-        popup.target = node ? MENU_TREE_ITEM : MENU_TREE_BACKGROUND;
+        popup.target = !node ? MENU_TREE_BACKGROUND
+                     : node == treeControlPanel() ? MENU_TREE_ACTION : MENU_TREE_ITEM;
     else if (row < 0)
         popup.target = MENU_LIST_BACKGROUND;
     else

@@ -110,7 +110,7 @@ UINT showContextMenu(HWND owner, POINT screen, const MenuState *state, const Pop
     } else {
         AppendMenuW(menu, MF_STRING, OPEN, L"開く(&O)");
         SetMenuDefaultItem(menu, OPEN, FALSE);
-        if (target != MENU_FILE)
+        if (target != MENU_FILE && target != MENU_TREE_ACTION)
             AppendMenuW(menu, MF_STRING, OPEN_NEW, L"新しいウィンドウで開く(&N)\tCtrl+Enter");
         if (target == MENU_TREE_ITEM) {
             AppendMenuW(menu, MF_STRING, RENAME_ITEM, L"名前の変更(&M)\tF2");
