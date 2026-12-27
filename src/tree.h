@@ -20,6 +20,8 @@ BOOL treeIsRegularFolder(HTREEITEM node);
 void treeBeginRename(HTREEITEM node);
 HTREEITEM treeContextNode(POINT point, BOOL keyboard, RECT *rect);
 HTREEITEM treeItemAt(POINT point);
+BOOL treeDropDestination(POINT point, WCHAR *path);
+void treeUpdateDropTarget(POINT point, BOOL active);
 LRESULT treeNotify(NMHDR *hdr);
 
 #endif

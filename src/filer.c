@@ -560,6 +560,37 @@ static HTREEITEM requestedNode(void)
     return node;
 }
 
+static BOOL resolveDrop(HWND target, POINT clientPt, WCHAR *destPath, void *context)
+{
+    (void)context;
+    return target == tree ? treeDropDestination(clientPt, destPath)
+                          : listDropDestination(clientPt, destPath);
+}
+
+static void highlightDrop(HWND target, POINT clientPt, BOOL active, void *context)
+{
+    (void)context;
+    if (target == tree) treeUpdateDropTarget(clientPt, active);
+    else listUpdateDropTarget(clientPt, active);
+}
+
+static void completeDrop(HWND target, const WCHAR *destPath, BOOL moved, HRESULT hr, void *context)
+{
+    (void)target;
+    (void)moved;
+    (void)context;
+    if (FAILED(hr)) {
+        if (hr != HRESULT_FROM_WIN32(ERROR_CANCELLED) && hr != E_ABORT)
+            report(L"ファイル操作に失敗しました。", (DWORD)hr);
+        return;
+    }
+    if (!_wcsicmp(destPath, current)) {
+        if (currentNode && current[0]) navigate(currentNode, AFTER_PASTE);
+    } else {
+        refreshTreeFolder(NULL, destPath, currentNode);
+    }
+}
+
 static BOOL createControls(HINSTANCE instance)
 {
     SHFILEINFOW info = {0};
@@ -572,6 +603,9 @@ static BOOL createControls(HINSTANCE instance)
     status = CreateWindowExW(0, STATUSCLASSNAMEW, NULL, style | SBARS_SIZEGRIP,
         0,0,0,0, window, (HMENU)3, instance, NULL);
     if (!tree || !list || !status) return FALSE;
+    DropHandler drop = { resolveDrop, highlightDrop, completeDrop, NULL };
+    registerDropTarget(tree, window, &drop);
+    registerDropTarget(list, window, &drop);
     layout();
     HTREEITEM start = loadTreeRoots();
     HTREEITEM requested = requestedNode();
@@ -694,6 +728,8 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
     case WM_DESTROY:
+        revokeDropTarget(tree);
+        revokeDropTarget(list);
         PostQuitMessage(0);
         return 0;
     }

@@ -36,6 +36,7 @@ bool nextSelected(int *row, SelectedItem *item)
 
 static int *clickRows;
 static int clickRow, clickCount;
+static int dropHighlightRow = -1;
 
 static void clearClickSelection(void)
 {
@@ -136,6 +137,7 @@ static void sortByColumn(int column)
     descending = column == sortColumn && !descending;
     sortColumn = column;
     clearClickSelection();
+    dropHighlightRow = -1;
     if (count > 1) {
         // The virtual list stores selection by index. Carry it along with each row.
         int focus = ListView_GetNextItem(list, -1, LVNI_FOCUSED);
@@ -199,6 +201,7 @@ BOOL listSetEntries(Entry *items, int n, BOOL drives)
     if (n && !newRows) return FALSE;
     for (int i = 0; i < n; ++i) newRows[i].entry = &items[i];
     clearClickSelection();
+    dropHighlightRow = -1;
     ListView_SetItemCount(list, 0);
     clearTypes();
     free(rows);
@@ -411,6 +414,33 @@ int listContextRow(POINT point, BOOL keyboard, RECT *rect)
         }
     }
     return row;
+}
+
+static int listDropFolderRow(POINT point)
+{
+    int row = listRowAt(point);
+    return row >= 0 && row < count && rows[row].entry->folder ? row : -1;
+}
+
+BOOL listDropDestination(POINT point, WCHAR *path)
+{
+    int row = listDropFolderRow(point);
+    if (row >= 0) return joinPath(path, currentPath(), rows[row].entry->name);
+    const WCHAR *base = currentPath();
+    if (!base[0]) return FALSE;
+    wcscpy(path, base);
+    return TRUE;
+}
+
+void listUpdateDropTarget(POINT point, BOOL active)
+{
+    int next = active ? listDropFolderRow(point) : -1;
+    if (next == dropHighlightRow) return;
+    if (dropHighlightRow >= 0 && dropHighlightRow < count)
+        ListView_SetItemState(list, dropHighlightRow, 0, LVIS_DROPHILITED);
+    dropHighlightRow = next;
+    if (dropHighlightRow >= 0)
+        ListView_SetItemState(list, dropHighlightRow, LVIS_DROPHILITED, LVIS_DROPHILITED);
 }
 
 static const WCHAR *entryName(int row)

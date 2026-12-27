@@ -18,6 +18,8 @@ BOOL listCanRename(void);
 void listBeginRename(void);
 BOOL listSelectName(const WCHAR *name);
 int listContextRow(POINT point, BOOL keyboard, RECT *rect);
+BOOL listDropDestination(POINT point, WCHAR *path);
+void listUpdateDropTarget(POINT point, BOOL active);
 BOOL handleListClick(const MSG *msg);
 LRESULT listNotify(NMHDR *hdr);
 

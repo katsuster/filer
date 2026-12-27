@@ -279,6 +279,54 @@ HTREEITEM treeItemAt(POINT point)
     return (hit.flags & TVHT_ONITEM) ? hit.hItem : NULL;
 }
 
+static HTREEITEM treeDropNode(POINT point)
+{
+    TVHITTESTINFO hit = { .pt = point };
+    TreeView_HitTest(tree, &hit);
+    HTREEITEM node = (hit.flags & (TVHT_ONITEM | TVHT_ONITEMRIGHT | TVHT_ONITEMBUTTON)) ? hit.hItem : NULL;
+    return node && node != computerNode ? node : NULL;
+}
+
+BOOL treeDropDestination(POINT point, WCHAR *path)
+{
+    HTREEITEM node = treeDropNode(point);
+    return node && nodePath(node, path);
+}
+
+void treeUpdateDropTarget(POINT point, BOOL active)
+{
+    static HTREEITEM hoverNode;
+    static DWORD hoverSince, lastScroll;
+    if (!active) {
+        hoverNode = NULL;
+        TreeView_SelectDropTarget(tree, NULL);
+        return;
+    }
+    DWORD now = GetTickCount();
+    RECT rc;
+    GetClientRect(tree, &rc);
+    int margin = px(20);
+    if (now - lastScroll >= 120) {
+        if (point.y < margin) {
+            SendMessageW(tree, WM_VSCROLL, SB_LINEUP, 0);
+            lastScroll = now;
+        } else if (point.y > rc.bottom - margin) {
+            SendMessageW(tree, WM_VSCROLL, SB_LINEDOWN, 0);
+            lastScroll = now;
+        }
+    }
+    HTREEITEM node = treeDropNode(point);
+    TreeView_SelectDropTarget(tree, node);
+    if (node != hoverNode) {
+        hoverNode = node;
+        hoverSince = now;
+    } else if (node && now - hoverSince >= 800 &&
+               !(TreeView_GetItemState(tree, node, TVIS_EXPANDED) & TVIS_EXPANDED)) {
+        TreeView_Expand(tree, node, TVE_EXPAND);
+        hoverSince = now;
+    }
+}
+
 LRESULT treeNotify(NMHDR *hdr)
 {
     if (hdr->code == TVN_BEGINLABELEDITW)

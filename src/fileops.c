@@ -362,3 +362,333 @@ HRESULT pasteFiles(HWND owner, const WCHAR *folder)
     }
     return hr;
 }
+
+static void writeDropEffect(IDataObject *data, const WCHAR *name, DWORD effect)
+{
+    FORMATETC format = { .cfFormat = (CLIPFORMAT)RegisterClipboardFormatW(name),
+                         .dwAspect = DVASPECT_CONTENT, .lindex = -1, .tymed = TYMED_HGLOBAL };
+    if (!format.cfFormat) return;
+    HGLOBAL mem = GlobalAlloc(GHND, sizeof(DWORD));
+    if (!mem) return;
+    DWORD *value = GlobalLock(mem);
+    if (value) {
+        *value = effect;
+        GlobalUnlock(mem);
+        STGMEDIUM medium = { .tymed = TYMED_HGLOBAL, .hGlobal = mem };
+        if (SUCCEEDED(IDataObject_SetData(data, &format, &medium, TRUE))) return;
+    }
+    GlobalFree(mem);
+}
+
+static WCHAR *extractDropPaths(IDataObject *data)
+{
+    FORMATETC format = { .cfFormat = CF_HDROP, .dwAspect = DVASPECT_CONTENT,
+                         .lindex = -1, .tymed = TYMED_HGLOBAL };
+    STGMEDIUM medium;
+    if (FAILED(IDataObject_GetData(data, &format, &medium))) return NULL;
+    WCHAR *paths = NULL;
+    if (medium.tymed == TYMED_HGLOBAL) {
+        HDROP drop = (HDROP)GlobalLock(medium.hGlobal);
+        if (drop) {
+            UINT count = DragQueryFileW(drop, 0xffffffff, NULL, 0);
+            if (count) {
+                paths = calloc((size_t)count * MAX_PATH + 1, sizeof(WCHAR));
+                if (paths) {
+                    WCHAR *p = paths;
+                    for (UINT i = 0; i < count; ++i) {
+                        UINT len = DragQueryFileW(drop, i, NULL, 0);
+                        if (!len || len >= MAX_PATH || DragQueryFileW(drop, i, p, MAX_PATH) != len ||
+                            PathIsRelativeW(p) || wcspbrk(p, L"*?")) {
+                            free(paths);
+                            paths = NULL;
+                            break;
+                        }
+                        p += len + 1;
+                    }
+                }
+            }
+            GlobalUnlock(medium.hGlobal);
+        }
+    }
+    ReleaseStgMedium(&medium);
+    return paths;
+}
+
+static BOOL analyzeDrop(const WCHAR *paths, const WCHAR *dest, BOOL *sameDrive, BOOL *sameParent)
+{
+    if (!paths || !*paths || !dest || !*dest) return FALSE;
+    int destDrive = PathGetDriveNumberW(dest);
+    BOOL allSameDrive = destDrive >= 0;
+    BOOL allSameParent = TRUE;
+    for (const WCHAR *p = paths; *p; p += wcslen(p) + 1) {
+        if (PathIsPrefixW(p, dest)) return FALSE;
+        if (allSameDrive && PathGetDriveNumberW(p) != destDrive) allSameDrive = FALSE;
+        if (allSameParent) {
+            WCHAR parent[MAX_PATH];
+            lstrcpynW(parent, p, ARRAYSIZE(parent));
+            PathRemoveFileSpecW(parent);
+            if (_wcsicmp(parent, dest)) allSameParent = FALSE;
+        }
+    }
+    *sameDrive = allSameDrive;
+    *sameParent = allSameParent;
+    return TRUE;
+}
+
+static DWORD chooseDropEffect(DWORD keyState, DWORD allowed, BOOL sameDrive, BOOL sameParent)
+{
+    allowed &= DROPEFFECT_COPY | DROPEFFECT_MOVE;
+    if (!allowed) return DROPEFFECT_NONE;
+    BOOL ctrl = (keyState & MK_CONTROL) != 0;
+    BOOL shift = (keyState & MK_SHIFT) != 0;
+    DWORD effect;
+    if (ctrl && !shift)
+        effect = (allowed & DROPEFFECT_COPY) ? DROPEFFECT_COPY : DROPEFFECT_NONE;
+    else if (shift && !ctrl)
+        effect = (allowed & DROPEFFECT_MOVE) ? DROPEFFECT_MOVE : DROPEFFECT_NONE;
+    else if (sameDrive)
+        effect = (allowed & DROPEFFECT_MOVE) ? DROPEFFECT_MOVE : DROPEFFECT_COPY;
+    else
+        effect = (allowed & DROPEFFECT_COPY) ? DROPEFFECT_COPY : DROPEFFECT_MOVE;
+    if (effect == DROPEFFECT_MOVE && sameParent) return DROPEFFECT_NONE;
+    return effect;
+}
+
+static DWORD showDropMenu(HWND owner, POINT screen, DWORD allowed, DWORD preferred, BOOL sameParent)
+{
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return DROPEFFECT_NONE;
+    BOOL canCopy = (allowed & DROPEFFECT_COPY) != 0;
+    BOOL canMove = (allowed & DROPEFFECT_MOVE) != 0 && !sameParent;
+    AppendMenuW(menu, MF_STRING | (canCopy ? MF_ENABLED : MF_GRAYED), 1, L"ここにコピー(&C)");
+    AppendMenuW(menu, MF_STRING | (canMove ? MF_ENABLED : MF_GRAYED), 2, L"ここに移動(&M)");
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(menu, MF_STRING, 3, L"キャンセル");
+    if (preferred == DROPEFFECT_MOVE && canMove) SetMenuDefaultItem(menu, 2, FALSE);
+    else if (canCopy) SetMenuDefaultItem(menu, 1, FALSE);
+    SetForegroundWindow(owner);
+    UINT choice = (UINT)TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON |
+                                       TPM_RETURNCMD | TPM_NONOTIFY,
+                                       screen.x, screen.y, 0, owner, NULL);
+    DestroyMenu(menu);
+    if (choice == 1) return DROPEFFECT_COPY;
+    if (choice == 2) return DROPEFFECT_MOVE;
+    return DROPEFFECT_NONE;
+}
+
+static HRESULT performDrop(HWND owner, IDataObject *data, const WCHAR *paths,
+                           const WCHAR *dest, BOOL move, BOOL renameCollision)
+{
+    DWORD flags = FOF_ALLOWUNDO | (renameCollision ? FOF_RENAMEONCOLLISION : 0);
+    BOOL wine = GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") != NULL;
+    if (wine) {
+        WCHAR destBuf[MAX_PATH + 1] = {0};
+        if (wcslen(dest) >= MAX_PATH) return HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE);
+        wcscpy(destBuf, dest);
+        SHFILEOPSTRUCTW op = { .hwnd = owner, .wFunc = move ? FO_MOVE : FO_COPY,
+            .pFrom = paths, .pTo = destBuf, .fFlags = (FILEOP_FLAGS)flags };
+        int result = SHFileOperationW(&op);
+        if (op.fAnyOperationsAborted) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+        return result ? E_FAIL : S_OK;
+    }
+    IShellItem *folder = NULL;
+    IFileOperation *op = NULL;
+    HRESULT hr = SHCreateItemFromParsingName(dest, NULL, &IID_IShellItem, (void **)&folder);
+    if (SUCCEEDED(hr)) {
+        hr = beginOperation(owner, flags, &op);
+        if (SUCCEEDED(hr)) {
+            hr = move ? IFileOperation_MoveItems(op, (IUnknown *)data, folder)
+                      : IFileOperation_CopyItems(op, (IUnknown *)data, folder);
+        }
+        IShellItem_Release(folder);
+    }
+    return finishOperation(op, hr);
+}
+
+typedef struct {
+    IDropTarget iface;
+    LONG refs;
+    HWND target;
+    HWND owner;
+    DropHandler handler;
+    IDropTargetHelper *helper;
+    WCHAR *paths;
+    BOOL rightDrag;
+} DropTarget;
+
+static void clearDropState(DropTarget *dt)
+{
+    free(dt->paths);
+    dt->paths = NULL;
+    dt->rightDrag = FALSE;
+    if (dt->handler.highlight)
+        dt->handler.highlight(dt->target, (POINT){0}, FALSE, dt->handler.context);
+}
+
+static HRESULT STDMETHODCALLTYPE dropTargetQueryInterface(IDropTarget *self, REFIID riid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IDropTarget)) {
+        *out = self;
+        IDropTarget_AddRef(self);
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG STDMETHODCALLTYPE dropTargetAddRef(IDropTarget *self)
+{
+    DropTarget *dt = (DropTarget *)self;
+    return (ULONG)InterlockedIncrement(&dt->refs);
+}
+
+static ULONG STDMETHODCALLTYPE dropTargetRelease(IDropTarget *self)
+{
+    DropTarget *dt = (DropTarget *)self;
+    ULONG refs = (ULONG)InterlockedDecrement(&dt->refs);
+    if (!refs) {
+        free(dt->paths);
+        if (dt->helper) IDropTargetHelper_Release(dt->helper);
+        free(dt);
+    }
+    return refs;
+}
+
+static DWORD updateDropOver(DropTarget *dt, DWORD keyState, POINTL pt, DWORD allowed)
+{
+    POINT client = { pt.x, pt.y };
+    ScreenToClient(dt->target, &client);
+    if (dt->handler.highlight)
+        dt->handler.highlight(dt->target, client, dt->paths != NULL, dt->handler.context);
+    if (!dt->paths || !dt->handler.resolve) return DROPEFFECT_NONE;
+    WCHAR dest[MAX_PATH];
+    BOOL sameDrive = FALSE, sameParent = FALSE;
+    if (!dt->handler.resolve(dt->target, client, dest, dt->handler.context) ||
+        !analyzeDrop(dt->paths, dest, &sameDrive, &sameParent))
+        return DROPEFFECT_NONE;
+    if (dt->rightDrag) {
+        DWORD copy = allowed & DROPEFFECT_COPY;
+        DWORD move = sameParent ? 0 : (allowed & DROPEFFECT_MOVE);
+        return sameDrive ? (move ? move : copy) : (copy ? copy : move);
+    }
+    return chooseDropEffect(keyState, allowed, sameDrive, sameParent);
+}
+
+static HRESULT STDMETHODCALLTYPE dropTargetDragEnter(IDropTarget *self, IDataObject *data,
+                                                     DWORD keyState, POINTL pt, DWORD *effect)
+{
+    DropTarget *dt = (DropTarget *)self;
+    free(dt->paths);
+    dt->paths = data ? extractDropPaths(data) : NULL;
+    dt->rightDrag = (keyState & MK_RBUTTON) != 0;
+    *effect = updateDropOver(dt, keyState, pt, *effect);
+    if (dt->helper) {
+        POINT p = { pt.x, pt.y };
+        IDropTargetHelper_DragEnter(dt->helper, dt->target, data, &p, *effect);
+    }
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE dropTargetDragOver(IDropTarget *self, DWORD keyState,
+                                                    POINTL pt, DWORD *effect)
+{
+    DropTarget *dt = (DropTarget *)self;
+    if (keyState & MK_RBUTTON) dt->rightDrag = TRUE;
+    *effect = updateDropOver(dt, keyState, pt, *effect);
+    if (dt->helper) {
+        POINT p = { pt.x, pt.y };
+        IDropTargetHelper_DragOver(dt->helper, &p, *effect);
+    }
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE dropTargetDragLeave(IDropTarget *self)
+{
+    DropTarget *dt = (DropTarget *)self;
+    clearDropState(dt);
+    if (dt->helper) IDropTargetHelper_DragLeave(dt->helper);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE dropTargetDrop(IDropTarget *self, IDataObject *data,
+                                                DWORD keyState, POINTL pt, DWORD *effect)
+{
+    DropTarget *dt = (DropTarget *)self;
+    POINT screen = { pt.x, pt.y };
+    POINT client = screen;
+    ScreenToClient(dt->target, &client);
+
+    WCHAR dest[MAX_PATH];
+    BOOL sameDrive = FALSE, sameParent = FALSE;
+    DWORD allowed = *effect;
+    DWORD chosen = DROPEFFECT_NONE;
+    BOOL valid = dt->paths && dt->handler.resolve &&
+                 dt->handler.resolve(dt->target, client, dest, dt->handler.context) &&
+                 analyzeDrop(dt->paths, dest, &sameDrive, &sameParent);
+
+    if (valid) {
+        DWORD preferred = chooseDropEffect(keyState, allowed, sameDrive, sameParent);
+        if (dt->rightDrag) {
+            if (dt->helper) IDropTargetHelper_Show(dt->helper, FALSE);
+            chosen = showDropMenu(dt->owner, screen, allowed, preferred, sameParent);
+        } else {
+            chosen = preferred;
+        }
+    }
+
+    if (dt->helper) IDropTargetHelper_Drop(dt->helper, data, &screen, chosen);
+    if (dt->handler.highlight)
+        dt->handler.highlight(dt->target, client, FALSE, dt->handler.context);
+
+    WCHAR *paths = dt->paths;
+    dt->paths = NULL;
+    dt->rightDrag = FALSE;
+
+    *effect = DROPEFFECT_NONE;
+    if (chosen == DROPEFFECT_COPY || chosen == DROPEFFECT_MOVE) {
+        BOOL move = chosen == DROPEFFECT_MOVE;
+        HRESULT hr = performDrop(dt->owner, data, paths, dest, move, !move && sameParent);
+        if (SUCCEEDED(hr)) {
+            *effect = chosen;
+            writeDropEffect(data, CFSTR_PERFORMEDDROPEFFECT, chosen);
+            writeDropEffect(data, CFSTR_LOGICALPERFORMEDDROPEFFECT, chosen);
+        }
+        if (dt->handler.completed)
+            dt->handler.completed(dt->target, dest, move, hr, dt->handler.context);
+    }
+    free(paths);
+    return S_OK;
+}
+
+static IDropTargetVtbl dropTargetVtbl = {
+    dropTargetQueryInterface,
+    dropTargetAddRef,
+    dropTargetRelease,
+    dropTargetDragEnter,
+    dropTargetDragOver,
+    dropTargetDragLeave,
+    dropTargetDrop
+};
+
+HRESULT registerDropTarget(HWND target, HWND owner, const DropHandler *handler)
+{
+    if (!target || !handler) return E_INVALIDARG;
+    DropTarget *dt = calloc(1, sizeof *dt);
+    if (!dt) return E_OUTOFMEMORY;
+    dt->iface.lpVtbl = &dropTargetVtbl;
+    dt->refs = 1;
+    dt->target = target;
+    dt->owner = owner;
+    dt->handler = *handler;
+    CoCreateInstance(&CLSID_DragDropHelper, NULL, CLSCTX_INPROC_SERVER,
+                     &IID_IDropTargetHelper, (void **)&dt->helper);
+    HRESULT hr = RegisterDragDrop(target, &dt->iface);
+    IDropTarget_Release(&dt->iface);
+    return hr;
+}
+
+void revokeDropTarget(HWND target)
+{
+    if (target) RevokeDragDrop(target);
+}
