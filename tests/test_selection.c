@@ -74,6 +74,26 @@ static void testJoin(void)
     CHECK(!joinPath(path, L"C:\\", name));
 }
 
+static void testNewItemPath(void)
+{
+    wchar_t path[PATH_CAPACITY], base[PATH_CAPACITY];
+    CHECK(newItemPath(path, L"C:\\", true, 1));
+    CHECK(!wcscmp(path, L"C:\\新しいフォルダー"));
+    CHECK(newItemPath(path, L"C:\\", true, 2));
+    CHECK(!wcscmp(path, L"C:\\新しいフォルダー (2)"));
+    CHECK(newItemPath(path, L"D:\\資料", false, 1));
+    CHECK(!wcscmp(path, L"D:\\資料\\新しいファイル"));
+    CHECK(newItemPath(path, L"D:\\資料", false, 12));
+    CHECK(!wcscmp(path, L"D:\\資料\\新しいファイル (12)"));
+    CHECK(!newItemPath(path, L"", false, 1));
+    CHECK(!newItemPath(path, L"C:\\", true, 0));
+    wmemset(base, L'x', LENGTH(base));
+    base[PATH_CAPACITY - 2 - wcslen(L"新しいファイル")] = 0;
+    CHECK(newItemPath(path, base, false, 1));
+    CHECK(wcslen(path) == PATH_CAPACITY - 1);
+    CHECK(!newItemPath(path, base, false, 2));
+}
+
 static void testPaths(void)
 {
     /* One explicit NUL and the string terminator end the clipboard list. */
@@ -218,7 +238,8 @@ int main(void)
     testNames();
     testSizes();
     testJoin();
+    testNewItemPath();
     testPaths();
-    puts("PASS: history, findPrefix, openRows, validItemName, selectedBytes, joinPath, selectedPaths");
+    puts("PASS: history, findPrefix, openRows, validItemName, selectedBytes, joinPath, newItemPath, selectedPaths");
     return 0;
 }

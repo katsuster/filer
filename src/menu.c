@@ -7,14 +7,17 @@ static void enableCommand(HMENU menu, UINT command, BOOL enabled)
     EnableMenuItem(menu, command, MF_BYCOMMAND | (enabled ? MF_ENABLED : MF_GRAYED));
 }
 
+static void addTransferItems(HMENU menu, BOOL shortcuts)
+{
+    AppendMenuW(menu, MF_STRING, FILE_CUT, shortcuts ? L"切り取り(&X)\tCtrl+X" : L"切り取り(&X)");
+    AppendMenuW(menu, MF_STRING, FILE_COPY, shortcuts ? L"コピー(&C)\tCtrl+C" : L"コピー(&C)");
+}
+
 typedef enum { NO_PASTE, PASTE_HERE, PASTE_INTO_FOLDER } PasteMode;
 
 static void addEditItems(HMENU menu, BOOL selection, PasteMode paste)
 {
-    if (selection) {
-        AppendMenuW(menu, MF_STRING, FILE_CUT, L"切り取り(&X)\tCtrl+X");
-        AppendMenuW(menu, MF_STRING, FILE_COPY, L"コピー(&C)\tCtrl+C");
-    }
+    if (selection) addTransferItems(menu, TRUE);
     if (paste != NO_PASTE)
         AppendMenuW(menu, MF_STRING, FILE_PASTE,
                     paste == PASTE_HERE ? L"貼り付け(&V)\tCtrl+V" : L"貼り付け(&V)");
@@ -117,10 +120,12 @@ UINT showContextMenu(HWND owner, POINT screen, const MenuState *state, const Pop
     }
     if (context->hasPath) {
         AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
-        if (state->canEdit || context->showPaste) {
+        if (state->canEdit || context->canTransfer || context->showPaste) {
             PasteMode paste = NO_PASTE;
             if (context->showPaste)
                 paste = target == MENU_LIST_BACKGROUND ? PASTE_HERE : PASTE_INTO_FOLDER;
+            if (target == MENU_TREE_ITEM && context->canTransfer)
+                addTransferItems(menu, FALSE);
             addEditItems(menu, state->canEdit, paste);
             AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
         }

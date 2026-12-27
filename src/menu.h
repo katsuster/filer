@@ -24,7 +24,7 @@ typedef enum {
 
 typedef struct {
     MenuTarget target;
-    BOOL expanded, hasPath, showPaste;
+    BOOL expanded, hasPath, canTransfer, showPaste;
 } PopupContext;
 
 HMENU createMenuBar(void);

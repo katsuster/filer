@@ -75,7 +75,9 @@ static void updateTitle(const WCHAR *name)
     SetWindowTextW(window, title);
 }
 
-static BOOL navigate(HTREEITEM node, BOOL refresh)
+typedef enum { VISIT_FOLDER, RELOAD_FOLDER, AFTER_PASTE } Navigation;
+
+static BOOL navigate(HTREEITEM node, Navigation action)
 {
     // An empty current path denotes the virtual drive list.
     WCHAR path[MAX_PATH] = L"";
@@ -101,18 +103,19 @@ static BOOL navigate(HTREEITEM node, BOOL refresh)
         TreeView_SetItemState(tree, currentNode, TVIS_BOLD, TVIS_BOLD);
     }
     wcscpy(current, path);
-    if (!refresh) historyRecord(&history, current);
+    if (action == VISIT_FOLDER) historyRecord(&history, current);
     WCHAR name[MAX_PATH];
     nodeName(node, name);
     updateTitle(name);
-    if (refresh) populateTree(node, entries, count);
+    if (action == RELOAD_FOLDER) populateTree(node, entries, count);
+    if (action == AFTER_PASTE) mergeTreeFolders(node, entries, folders, NULL);
     updateStatus();
     return TRUE;
 }
 
 BOOL openNode(HTREEITEM node)
 {
-    if (!node || (node != currentNode && !navigate(node, FALSE))) return FALSE;
+    if (!node || (node != currentNode && !navigate(node, VISIT_FOLDER))) return FALSE;
     if (TreeView_GetSelection(tree) != node) TreeView_SelectItem(tree, node);
     TreeView_EnsureVisible(tree, node);
     return TRUE;
@@ -193,9 +196,20 @@ static void copyPath(const WCHAR *path)
     MessageBoxW(window, L"パスをクリップボードにコピーできませんでした。", L"filer", MB_ICONWARNING);
 }
 
+// A tree item handle may be replaced between Cut and Paste.
+static WCHAR transferFolder[MAX_PATH];
+static DWORD transferSequence;
+static BOOL transferCut;
+
+static BOOL hasTreeTransfer(void)
+{
+    return transferSequence && transferSequence == GetClipboardSequenceNumber();
+}
+
 static BOOL canPaste(const WCHAR *destination)
 {
-    return destination && destination[0] && IsClipboardFormatAvailable(CF_HDROP);
+    if (!destination || !*destination || !IsClipboardFormatAvailable(CF_HDROP)) return FALSE;
+    return !hasTreeTransfer() || !PathIsPrefixW(transferFolder, destination);
 }
 
 static BOOL confirmDelete(const WCHAR *paths, int n, BOOL recycle)
@@ -212,14 +226,63 @@ static BOOL confirmDelete(const WCHAR *paths, int n, BOOL recycle)
                        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
 }
 
-static void editFiles(UINT command, const WCHAR *destination)
+typedef struct {
+    HWND pane;
+    HTREEITEM node;
+    int row;
+    const WCHAR *path;  // Only a context menu has a hit-tested path.
+    const WCHAR *destination;
+} CommandTarget;
+
+static BOOL canTransferFolder(const CommandTarget *target)
+{
+    return target->pane == tree && target->path && target->path[0] &&
+           treeIsRegularFolder(target->node);
+}
+
+static void refreshAfterPaste(const CommandTarget *target, BOOL fromTree)
+{
+    BOOL reload = !fromTree || !_wcsicmp(target->destination, current);
+    if (fromTree && transferCut) {
+        WCHAR parent[MAX_PATH];
+        wcscpy(parent, transferFolder);
+        PathRemoveFileSpecW(parent);
+        // The open directory itself (or an ancestor) may have moved.
+        if (PathIsPrefixW(transferFolder, current) &&
+            GetFileAttributesW(transferFolder) == INVALID_FILE_ATTRIBUTES) {
+            DWORD error = GetLastError();
+            if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
+                if (!openNode(findFolderNode(parent))) openNode(treeComputer());
+            }
+        }
+        if (!_wcsicmp(parent, current)) reload = TRUE;
+        else refreshTreeFolder(NULL, parent, currentNode);
+    }
+    if (_wcsicmp(target->destination, current))
+        refreshTreeFolder(target->node, target->destination, currentNode);
+    if (reload && currentNode && current[0]) navigate(currentNode, AFTER_PASTE);
+}
+
+static void editFiles(UINT command, const CommandTarget *target)
 {
     // Capture Shift before confirmation so the prompt and operation always agree.
     const BOOL recycle = !(GetKeyState(VK_SHIFT) & 0x8000);
     HRESULT hr;
     if (command == FILE_PASTE) {
-        if (!canPaste(destination)) return;
-        hr = pasteFiles(window, destination);
+        if (!canPaste(target->destination)) return;
+        BOOL fromTree = hasTreeTransfer();
+        hr = pasteFiles(window, target->destination);
+        refreshAfterPaste(target, fromTree);
+    } else if (target->pane == tree) {
+        if ((command != FILE_COPY && command != FILE_CUT) || !canTransferFolder(target)) return;
+        WCHAR paths[MAX_PATH + 1] = {0};
+        wcscpy(paths, target->path);
+        hr = putFiles(window, paths, wcslen(paths) + 2, command == FILE_CUT);
+        if (SUCCEEDED(hr)) {
+            wcscpy(transferFolder, paths);
+            transferSequence = GetClipboardSequenceNumber();
+            transferCut = command == FILE_CUT;
+        }
     } else {
         if (!current[0]) return;
         int n = ListView_GetSelectedCount(list);
@@ -245,7 +308,7 @@ static void editFiles(UINT command, const WCHAR *destination)
     }
     if (FAILED(hr) && hr != HRESULT_FROM_WIN32(ERROR_CANCELLED) && hr != E_ABORT)
         report(L"ファイル操作に失敗しました。", (DWORD)hr);
-    if (command != FILE_COPY && command != FILE_CUT)
+    if (command == CMD_DELETE)
         SendMessageW(window, WM_COMMAND, REFRESH, 0);
 }
 
@@ -258,7 +321,7 @@ static void createItem(BOOL folder)
         report(current, error);
         return;
     }
-    if (navigate(currentNode, TRUE) && listSelectName(PathFindFileNameW(path)))
+    if (navigate(currentNode, RELOAD_FOLDER) && listSelectName(PathFindFileNameW(path)))
         listBeginRename();
 }
 
@@ -267,7 +330,7 @@ static WCHAR renamedFolder[MAX_PATH], renamedName[MAX_PATH];
 
 static BOOL canRename(HWND pane, HTREEITEM node)
 {
-    return pane == tree ? treeCanRename(node) : pane == list && listCanRename();
+    return pane == tree ? treeIsRegularFolder(node) : pane == list && listCanRename();
 }
 
 BOOL renameItem(const WCHAR *base, const WCHAR *oldName, const WCHAR *name)
@@ -320,17 +383,9 @@ void listRenamed(const WCHAR *name)
 
 static void reselectRenamed(void)
 {
-    if (!currentNode || wcscmp(current, renamedFolder) || !navigate(currentNode, TRUE)) return;
+    if (!currentNode || wcscmp(current, renamedFolder) || !navigate(currentNode, RELOAD_FOLDER)) return;
     listSelectName(renamedName);
 }
-
-typedef struct {
-    HWND pane;
-    HTREEITEM node;
-    int row;
-    const WCHAR *path;  // Only a context menu has a hit-tested path.
-    const WCHAR *destination;
-} CommandTarget;
 
 static void executeCommand(UINT command, const CommandTarget *target);
 
@@ -405,6 +460,7 @@ static void contextMenu(HWND pane, POINT screen)
     PopupContext popup = {
         .expanded = node && TreeView_GetItemState(tree, node, TVIS_EXPANDED),
         .hasPath = path[0] != 0,
+        .canTransfer = canTransferFolder(&target),
         .showPaste = destination != NULL
     };
     if (pane == tree)
@@ -505,7 +561,7 @@ static void executeCommand(UINT command, const CommandTarget *target)
         changeView(command);
         break;
     case FILE_CUT: case FILE_COPY: case FILE_PASTE: case CMD_DELETE:
-        editFiles(command, target->destination);
+        editFiles(command, target);
         break;
     case RENAME_ITEM:
         if (target->pane == tree) treeBeginRename(target->node);
@@ -538,7 +594,7 @@ static void executeCommand(UINT command, const CommandTarget *target)
     case UP:
         if (currentNode) openNode(TreeView_GetParent(tree, currentNode));
         break;
-    case REFRESH: if (currentNode) navigate(currentNode, TRUE); break;
+    case REFRESH: if (currentNode) navigate(currentNode, RELOAD_FOLDER); break;
     case FOCUS_TREE: SetFocus(tree); break;
     case FOCUS_LIST: SetFocus(list); break;
     case QUIT: DestroyWindow(window); break;
