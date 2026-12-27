@@ -34,6 +34,25 @@ bool nextSelected(int *row, SelectedItem *item)
     return true;
 }
 
+int listSelectedPidls(void ***out)
+{
+    *out = NULL;
+    int n = ListView_GetSelectedCount(list);
+    if (n <= 0) return 0;
+    void **pidls = calloc((size_t)n, sizeof *pidls);
+    if (!pidls) return -1;
+    int row = -1, collected = 0;
+    while ((row = ListView_GetNextItem(list, row, LVNI_SELECTED)) >= 0 && row < count && collected < n) {
+        if (rows[row].entry->pidl) pidls[collected++] = rows[row].entry->pidl;
+    }
+    if (!collected) {
+        free(pidls);
+        return 0;
+    }
+    *out = pidls;
+    return collected;
+}
+
 static int *clickRows;
 static int clickRow, clickCount;
 static int dropHighlightRow = -1;

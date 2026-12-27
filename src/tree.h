@@ -6,11 +6,14 @@
 
 #define COMPUTER_LABEL L"マイコンピュータ"
 #define CONTROL_PANEL_LABEL L"コントロール パネル"
+#define RECYCLE_BIN_LABEL L"ごみ箱"
 
 HWND createTree(HWND owner, HINSTANCE instance, HIMAGELIST images, int icon);
 HTREEITEM loadTreeRoots(void);
 HTREEITEM treeComputer(void);
 HTREEITEM treeControlPanel(void);
+HTREEITEM treeRecycleBin(void);
+void treeUpdateRecycleIcon(void);
 void nodeName(HTREEITEM node, WCHAR *name);
 BOOL nodePath(HTREEITEM node, WCHAR *path);
 void populateTree(HTREEITEM node, Entry *items, int n);

@@ -90,7 +90,7 @@ void updateMenuBar(HMENU bar, const MenuState *state)
     enableCommand(bar, FILE_CUT, state->canEdit);
     enableCommand(bar, FILE_COPY, state->canEdit);
     enableCommand(bar, FILE_PASTE, state->canPaste);
-    enableCommand(bar, CMD_DELETE, state->canEdit);
+    enableCommand(bar, CMD_DELETE, state->canDelete);
     enableCommand(bar, RENAME_ITEM, state->canRename);
     EnableMenuItem(GetSubMenu(bar, FILE_MENU_INDEX), NEW_MENU_INDEX,
                    MF_BYPOSITION | (state->canCreate ? MF_ENABLED : MF_GRAYED));
@@ -102,11 +102,29 @@ UINT showContextMenu(HWND owner, POINT screen, const MenuState *state, const Pop
     HMENU menu = CreatePopupMenu();
     if (!menu) return 0;
     MenuTarget target = context->target;
-    if (target == MENU_LIST_BACKGROUND || target == MENU_TREE_BACKGROUND) {
-        if (target == MENU_LIST_BACKGROUND) addViewItems(menu);
+    if (target == MENU_LIST_BACKGROUND || target == MENU_TREE_BACKGROUND ||
+        target == MENU_RECYCLE_BACKGROUND) {
+        if (target != MENU_TREE_BACKGROUND) addViewItems(menu);
         addNavigationItems(menu);
         updateViewItems(menu, state);
         enableCommand(menu, UP, state->canGoUp);
+        if (target == MENU_RECYCLE_BACKGROUND) {
+            AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+            AppendMenuW(menu, MF_STRING, EMPTY_RECYCLE_BIN, L"ごみ箱を空にする(&B)");
+            enableCommand(menu, EMPTY_RECYCLE_BIN, context->canEmptyRecycle);
+        }
+    } else if (target == MENU_RECYCLE_ITEM) {
+        AppendMenuW(menu, MF_STRING, RESTORE_ITEM, L"元に戻す(&E)");
+        SetMenuDefaultItem(menu, RESTORE_ITEM, FALSE);
+        AppendMenuW(menu, MF_STRING, CMD_DELETE, L"削除(&D)\tDel");
+        AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+        AppendMenuW(menu, MF_STRING, PROPERTIES, L"プロパティ(&P)");
+    } else if (target == MENU_RECYCLE_TREE) {
+        AppendMenuW(menu, MF_STRING, OPEN, L"開く(&O)");
+        SetMenuDefaultItem(menu, OPEN, FALSE);
+        AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+        AppendMenuW(menu, MF_STRING, EMPTY_RECYCLE_BIN, L"ごみ箱を空にする(&B)");
+        enableCommand(menu, EMPTY_RECYCLE_BIN, context->canEmptyRecycle);
     } else {
         AppendMenuW(menu, MF_STRING, OPEN, L"開く(&O)");
         SetMenuDefaultItem(menu, OPEN, FALSE);

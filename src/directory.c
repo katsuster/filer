@@ -1,5 +1,6 @@
 #define _WIN32_WINNT 0x0601
 #include "directory.h"
+#include <objbase.h>
 #include <shellapi.h>
 #include <shlwapi.h>
 #include <stdlib.h>
@@ -48,6 +49,7 @@ DWORD scanDirectory(const WCHAR *path, BOOL dirsOnly, int folderIcon, Entry **re
         e->modified = data.ftLastWriteTime;
         e->size = ((ULONGLONG)data.nFileSizeHigh << 32) | data.nFileSizeLow;
         e->icon = folder ? folderIcon : -1;
+        e->pidl = NULL;
     } while (FindNextFileW(h, &data));
     if (!err) {
         err = GetLastError();
@@ -83,4 +85,12 @@ DWORD scanDrives(Entry **items, int *n)
         drive->icon = info.iIcon;
     }
     return ERROR_SUCCESS;
+}
+
+void freeEntries(Entry *items, int count)
+{
+    if (!items) return;
+    for (int i = 0; i < count; ++i)
+        CoTaskMemFree(items[i].pidl);
+    free(items);
 }

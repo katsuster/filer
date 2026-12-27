@@ -57,14 +57,16 @@ static void updateStatus(void)
 {
     WCHAR summary[128], size[64];
     unsigned selected = ListView_GetSelectedCount(list);
-    if (current[0]) {
+    BOOL recycle = currentNode == treeRecycleBin();
+    if (current[0] || recycle) {
         StrFormatByteSizeW(selectedBytes(nextSelected), size, ARRAYSIZE(size));
         swprintf(summary, ARRAYSIZE(summary), L"  フォルダー %d    ファイル %d    選択 %u 件    合計 %ls",
                  folders, count - folders, selected, size);
     } else {
         swprintf(summary, ARRAYSIZE(summary), L"  ドライブ %d    選択 %u 件", count, selected);
     }
-    SendMessageW(status, SB_SETTEXTW, 0, (LPARAM)(current[0] ? current : COMPUTER_LABEL));
+    const WCHAR *label = current[0] ? current : recycle ? RECYCLE_BIN_LABEL : COMPUTER_LABEL;
+    SendMessageW(status, SB_SETTEXTW, 0, (LPARAM)label);
     SendMessageW(status, SB_SETTEXTW, 1, (LPARAM)summary);
 }
 
@@ -79,20 +81,27 @@ typedef enum { VISIT_FOLDER, RELOAD_FOLDER, AFTER_PASTE } Navigation;
 
 static BOOL navigate(HTREEITEM node, Navigation action)
 {
-    // An empty current path denotes the virtual drive list.
+    // An empty current path denotes a virtual view (Computer or Recycle Bin).
     WCHAR path[MAX_PATH] = L"";
     BOOL computer = node == treeComputer();
-    if (!computer && !nodePath(node, path)) { report(L"フォルダー", ERROR_FILENAME_EXCED_RANGE); return FALSE; }
-    Entry *items;
-    int n;
-    DWORD err = computer ? scanDrives(&items, &n) : scanDirectory(path, FALSE, folderIcon, &items, &n);
-    if (err) { report(computer ? COMPUTER_LABEL : path, err); return FALSE; }
-    if (!listSetEntries(items, n, computer)) {
-        free(items);
-        report(computer ? COMPUTER_LABEL : path, ERROR_OUTOFMEMORY);
+    BOOL recycle = node == treeRecycleBin();
+    if (!computer && !recycle && !nodePath(node, path)) {
+        report(L"フォルダー", ERROR_FILENAME_EXCED_RANGE);
         return FALSE;
     }
-    free(entries);
+    Entry *items;
+    int n;
+    const WCHAR *label = computer ? COMPUTER_LABEL : recycle ? RECYCLE_BIN_LABEL : path;
+    DWORD err = computer ? scanDrives(&items, &n)
+              : recycle ? scanRecycleBin(folderIcon, &items, &n)
+              : scanDirectory(path, FALSE, folderIcon, &items, &n);
+    if (err) { report(label, err); return FALSE; }
+    if (!listSetEntries(items, n, computer)) {
+        freeEntries(items, n);
+        report(label, ERROR_OUTOFMEMORY);
+        return FALSE;
+    }
+    freeEntries(entries, count);
     entries = items;
     count = n;
     folders = 0;
@@ -103,12 +112,13 @@ static BOOL navigate(HTREEITEM node, Navigation action)
         TreeView_SetItemState(tree, currentNode, TVIS_BOLD, TVIS_BOLD);
     }
     wcscpy(current, path);
-    if (action == VISIT_FOLDER) historyRecord(&history, current);
+    if (action == VISIT_FOLDER) historyRecord(&history, recycle ? RECYCLE_BIN_TARGET : current);
     WCHAR name[MAX_PATH];
     nodeName(node, name);
     updateTitle(name);
-    if (action == RELOAD_FOLDER) populateTree(node, entries, count);
-    if (action == AFTER_PASTE) mergeTreeFolders(node, entries, folders, NULL);
+    if (action == RELOAD_FOLDER && !recycle) populateTree(node, entries, count);
+    if (action == AFTER_PASTE && !recycle) mergeTreeFolders(node, entries, folders, NULL);
+    if (recycle) treeUpdateRecycleIcon();
     updateStatus();
     return TRUE;
 }
@@ -141,7 +151,9 @@ static void launchFiler(const WCHAR *path)
         report(L"filer", len ? ERROR_FILENAME_EXCED_RANGE : GetLastError());
         return;
     }
-    if (path) {
+    if (path && !wcscmp(path, RECYCLE_BIN_TARGET)) {
+        swprintf(command, ARRAYSIZE(command), L"\"%ls\" --recycle", exe);
+    } else if (path) {
         // A drive root ends in a backslash immediately before the closing quote.
         const WCHAR *escape = *path && path[wcslen(path) - 1] == L'\\' ? L"\\" : L"";
         swprintf(command, ARRAYSIZE(command), L"\"%ls\" --folder \"%ls%ls\"", exe, path, escape);
@@ -164,6 +176,7 @@ static void launchTreeNode(HTREEITEM node)
     if (!node) return;
     if (node == treeControlPanel()) openControlPanel();
     else if (node == treeComputer()) launchFiler(NULL);
+    else if (node == treeRecycleBin()) launchFiler(RECYCLE_BIN_TARGET);
     else if (nodePath(node, path)) launchFiler(path);
     else report(L"フォルダー", ERROR_FILENAME_EXCED_RANGE);
 }
@@ -172,6 +185,10 @@ void openEntry(int index, bool separate)
 {
     const Entry *e = listEntry(index);
     if (!e) return;
+    if (currentNode == treeRecycleBin()) {
+        if (e->pidl) invokeRecycleVerb(window, &e->pidl, 1, "properties");
+        return;
+    }
     WCHAR path[MAX_PATH];
     if (!joinPath(path, current, e->name)) { report(current, ERROR_FILENAME_EXCED_RANGE); return; }
     if (!e->folder) {
@@ -275,8 +292,38 @@ static void refreshAfterPaste(const CommandTarget *target, BOOL fromTree)
     if (reload && currentNode && current[0]) navigate(currentNode, AFTER_PASTE);
 }
 
+static void invokeRecycleSelection(const char *verb)
+{
+    if (currentNode != treeRecycleBin()) return;
+    void **pidls = NULL;
+    int n = listSelectedPidls(&pidls);
+    if (n < 0) { report(RECYCLE_BIN_LABEL, ERROR_OUTOFMEMORY); return; }
+    if (!n) return;
+    HRESULT hr = invokeRecycleVerb(window, pidls, n, verb);
+    free(pidls);
+    if (FAILED(hr) && hr != HRESULT_FROM_WIN32(ERROR_CANCELLED) && hr != E_ABORT)
+        report(L"ファイル操作に失敗しました。", (DWORD)hr);
+    if (strcmp(verb, "properties")) {
+        treeUpdateRecycleIcon();
+        if (currentNode == treeRecycleBin()) navigate(currentNode, RELOAD_FOLDER);
+    }
+}
+
+static void emptyRecycle(void)
+{
+    HRESULT hr = emptyRecycleBin(window);
+    if (FAILED(hr) && hr != HRESULT_FROM_WIN32(ERROR_CANCELLED) && hr != E_ABORT)
+        report(RECYCLE_BIN_LABEL, (DWORD)hr);
+    treeUpdateRecycleIcon();
+    if (currentNode == treeRecycleBin()) navigate(currentNode, RELOAD_FOLDER);
+}
+
 static void editFiles(UINT command, const CommandTarget *target)
 {
+    if (command == CMD_DELETE && currentNode == treeRecycleBin() && target->pane == list) {
+        invokeRecycleSelection("delete");
+        return;
+    }
     // Capture Shift before confirmation so the prompt and operation always agree.
     const BOOL recycle = !(GetKeyState(VK_SHIFT) & 0x8000);
     HRESULT hr;
@@ -320,8 +367,10 @@ static void editFiles(UINT command, const CommandTarget *target)
     }
     if (FAILED(hr) && hr != HRESULT_FROM_WIN32(ERROR_CANCELLED) && hr != E_ABORT)
         report(L"ファイル操作に失敗しました。", (DWORD)hr);
-    if (command == CMD_DELETE)
+    if (command == CMD_DELETE) {
+        treeUpdateRecycleIcon();
         SendMessageW(window, WM_COMMAND, REFRESH, 0);
+    }
 }
 
 void dragSelection(POINT origin, BOOL rightButton)
@@ -433,6 +482,7 @@ static MenuState menuState(const CommandTarget *target)
 {
     BOOL listSelection = target->pane == list &&
         (target->path ? target->row >= 0 : ListView_GetSelectedCount(list) != 0);
+    BOOL recycle = currentNode == treeRecycleBin();
     return (MenuState){
         .viewMode = listViewMode(),
         .canBack = historyCanMove(&history, -1),
@@ -441,6 +491,7 @@ static MenuState menuState(const CommandTarget *target)
         .canOpen = target->node || listSelection,
         .canCreate = current[0] != 0,
         .canEdit = current[0] && listSelection,
+        .canDelete = (current[0] || recycle) && listSelection,
         .canRename = canRename(target->pane, target->node),
         .canPaste = canPaste(target->destination)
     };
@@ -475,10 +526,13 @@ static void contextMenu(HWND pane, POINT screen)
         screen = (POINT){ max(0, rect.left) + px(12), rect.bottom ? rect.bottom : px(32) };
         ClientToScreen(pane, &screen);
     }
-    if (node && (node == treeComputer() || node == treeControlPanel())) {
+    BOOL inRecycle = pane == list && currentNode == treeRecycleBin();
+    if (node && (node == treeComputer() || node == treeControlPanel() || node == treeRecycleBin())) {
         path[0] = 0;
     } else if (node) {
         if (!nodePath(node, path)) { report(L"フォルダー", ERROR_FILENAME_EXCED_RANGE); return; }
+    } else if (inRecycle) {
+        path[0] = 0;
     } else if (row >= 0) {
         if (!entry || !joinPath(path, current, entry->name)) {
             report(current, ERROR_FILENAME_EXCED_RANGE);
@@ -503,13 +557,19 @@ static void contextMenu(HWND pane, POINT screen)
         .canTransfer = canTransferFolder(&target),
         .showPaste = destination != NULL
     };
-    if (pane == tree)
+    if (pane == tree) {
         popup.target = !node ? MENU_TREE_BACKGROUND
-                     : node == treeControlPanel() ? MENU_TREE_ACTION : MENU_TREE_ITEM;
-    else if (row < 0)
+                     : node == treeControlPanel() ? MENU_TREE_ACTION
+                     : node == treeRecycleBin() ? MENU_RECYCLE_TREE : MENU_TREE_ITEM;
+    } else if (inRecycle) {
+        popup.target = row < 0 ? MENU_RECYCLE_BACKGROUND : MENU_RECYCLE_ITEM;
+    } else if (row < 0) {
         popup.target = MENU_LIST_BACKGROUND;
-    else
+    } else {
         popup.target = entry->folder ? MENU_FOLDER : MENU_FILE;
+    }
+    if (popup.target == MENU_RECYCLE_TREE || popup.target == MENU_RECYCLE_BACKGROUND)
+        popup.canEmptyRecycle = recycleBinHasItems();
 
     if (node) TreeView_SelectDropTarget(tree, node);
     UINT command = showContextMenu(window, screen, &state, &popup);
@@ -546,6 +606,7 @@ static void layout(void)
 
 static bool visitHistory(const WCHAR *path)
 {
+    if (!wcscmp(path, RECYCLE_BIN_TARGET)) return openNode(treeRecycleBin());
     // The virtual computer view is represented by an empty path.
     if (*path) {
         DWORD attributes = GetFileAttributesW(path);
@@ -563,6 +624,7 @@ static HTREEITEM requestedNode(void)
     if (!argv) return NULL;
     HTREEITEM node = NULL;
     if (argc == 2 && !wcscmp(argv[1], L"--computer")) node = treeComputer();
+    if (argc == 2 && !wcscmp(argv[1], L"--recycle")) node = treeRecycleBin();
     if (argc == 3 && !wcscmp(argv[1], L"--folder")) {
         WCHAR path[MAX_PATH];
         DWORD len = GetFullPathNameW(argv[2], MAX_PATH, path, NULL);
@@ -576,15 +638,19 @@ static HTREEITEM requestedNode(void)
 static BOOL resolveDrop(HWND target, POINT clientPt, WCHAR *destPath, void *context)
 {
     (void)context;
-    return target == tree ? treeDropDestination(clientPt, destPath)
-                          : listDropDestination(clientPt, destPath);
+    if (target == tree) return treeDropDestination(clientPt, destPath);
+    if (currentNode == treeRecycleBin()) {
+        wcscpy(destPath, RECYCLE_BIN_TARGET);
+        return TRUE;
+    }
+    return listDropDestination(clientPt, destPath);
 }
 
 static void highlightDrop(HWND target, POINT clientPt, BOOL active, void *context)
 {
     (void)context;
     if (target == tree) treeUpdateDropTarget(clientPt, active);
-    else listUpdateDropTarget(clientPt, active);
+    else listUpdateDropTarget(clientPt, active && currentNode != treeRecycleBin());
 }
 
 static void completeDrop(HWND target, const WCHAR *destPath, BOOL moved, HRESULT hr, void *context)
@@ -597,7 +663,10 @@ static void completeDrop(HWND target, const WCHAR *destPath, BOOL moved, HRESULT
             report(L"ファイル操作に失敗しました。", (DWORD)hr);
         return;
     }
-    if (!_wcsicmp(destPath, current)) {
+    if (!wcscmp(destPath, RECYCLE_BIN_TARGET)) {
+        treeUpdateRecycleIcon();
+        if (currentNode == treeRecycleBin()) navigate(currentNode, RELOAD_FOLDER);
+    } else if (!_wcsicmp(destPath, current)) {
         if (currentNode && current[0]) navigate(currentNode, AFTER_PASTE);
     } else {
         refreshTreeFolder(NULL, destPath, currentNode);
@@ -655,7 +724,18 @@ static void executeCommand(UINT command, const CommandTarget *target)
     case COPY_PATH:
         if (target->path && target->path[0]) copyPath(target->path);
         break;
+    case RESTORE_ITEM:
+        invokeRecycleSelection("undelete");
+        break;
+    case EMPTY_RECYCLE_BIN:
+        emptyRecycle();
+        break;
     case PROPERTIES: {
+        if (currentNode == treeRecycleBin() && target->pane == list) {
+            const Entry *entry = listEntry(target->row);
+            if (entry && entry->pidl) invokeRecycleVerb(window, &entry->pidl, 1, "properties");
+            break;
+        }
         if (!target->path || !target->path[0]) break;
         SHELLEXECUTEINFOW info = { .cbSize = sizeof info, .hwnd = window,
             .fMask = SEE_MASK_INVOKEIDLIST | SEE_MASK_FLAG_NO_UI,
@@ -802,7 +882,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR cmd, int show)
     }
     DestroyAcceleratorTable(accel);
     freeList();
-    free(entries);
+    freeEntries(entries, count);
     OleUninitialize();
     return 0;
 }

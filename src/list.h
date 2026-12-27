@@ -13,6 +13,7 @@ const Entry *listEntry(int row);
 UINT listViewMode(void);
 void changeView(UINT mode);
 bool nextSelected(int *row, SelectedItem *item);
+int listSelectedPidls(void ***out);
 void openSelection(int index, bool separate);
 BOOL listCanRename(void);
 void listBeginRename(void);

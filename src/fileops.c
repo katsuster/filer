@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <shlobj.h>
 #include <shlwapi.h>
+#include <limits.h>
 #include <stdlib.h>
 #include "fileops.h"
 #include "selection.h"
@@ -555,6 +556,11 @@ static ULONG STDMETHODCALLTYPE dropTargetRelease(IDropTarget *self)
     return refs;
 }
 
+static BOOL isRecycleTarget(const WCHAR *dest)
+{
+    return dest && !wcscmp(dest, RECYCLE_BIN_TARGET);
+}
+
 static DWORD updateDropOver(DropTarget *dt, DWORD keyState, POINTL pt, DWORD allowed)
 {
     POINT client = { pt.x, pt.y };
@@ -564,8 +570,11 @@ static DWORD updateDropOver(DropTarget *dt, DWORD keyState, POINTL pt, DWORD all
     if (!dt->paths || !dt->handler.resolve) return DROPEFFECT_NONE;
     WCHAR dest[MAX_PATH];
     BOOL sameDrive = FALSE, sameParent = FALSE;
-    if (!dt->handler.resolve(dt->target, client, dest, dt->handler.context) ||
-        !analyzeDrop(dt->paths, dest, &sameDrive, &sameParent))
+    if (!dt->handler.resolve(dt->target, client, dest, dt->handler.context))
+        return DROPEFFECT_NONE;
+    if (isRecycleTarget(dest))
+        return (allowed & DROPEFFECT_MOVE) ? DROPEFFECT_MOVE : DROPEFFECT_NONE;
+    if (!analyzeDrop(dt->paths, dest, &sameDrive, &sameParent))
         return DROPEFFECT_NONE;
     if (dt->rightDrag) {
         DWORD copy = allowed & DROPEFFECT_COPY;
@@ -623,11 +632,13 @@ static HRESULT STDMETHODCALLTYPE dropTargetDrop(IDropTarget *self, IDataObject *
     BOOL sameDrive = FALSE, sameParent = FALSE;
     DWORD allowed = *effect;
     DWORD chosen = DROPEFFECT_NONE;
-    BOOL valid = dt->paths && dt->handler.resolve &&
-                 dt->handler.resolve(dt->target, client, dest, dt->handler.context) &&
-                 analyzeDrop(dt->paths, dest, &sameDrive, &sameParent);
-
-    if (valid) {
+    BOOL recycle = FALSE;
+    BOOL resolved = dt->paths && dt->handler.resolve &&
+                    dt->handler.resolve(dt->target, client, dest, dt->handler.context);
+    if (resolved && isRecycleTarget(dest)) {
+        recycle = TRUE;
+        if (allowed & DROPEFFECT_MOVE) chosen = DROPEFFECT_MOVE;
+    } else if (resolved && analyzeDrop(dt->paths, dest, &sameDrive, &sameParent)) {
         DWORD preferred = chooseDropEffect(keyState, allowed, sameDrive, sameParent);
         if (dt->rightDrag) {
             if (dt->helper) IDropTargetHelper_Show(dt->helper, FALSE);
@@ -648,7 +659,8 @@ static HRESULT STDMETHODCALLTYPE dropTargetDrop(IDropTarget *self, IDataObject *
     *effect = DROPEFFECT_NONE;
     if (chosen == DROPEFFECT_COPY || chosen == DROPEFFECT_MOVE) {
         BOOL move = chosen == DROPEFFECT_MOVE;
-        HRESULT hr = performDrop(dt->owner, data, paths, dest, move, !move && sameParent);
+        HRESULT hr = recycle ? deleteFiles(dt->owner, paths, TRUE)
+                             : performDrop(dt->owner, data, paths, dest, move, !move && sameParent);
         if (SUCCEEDED(hr)) {
             *effect = chosen;
             writeDropEffect(data, CFSTR_PERFORMEDDROPEFFECT, chosen);
@@ -691,4 +703,149 @@ HRESULT registerDropTarget(HWND target, HWND owner, const DropHandler *handler)
 void revokeDropTarget(HWND target)
 {
     if (target) RevokeDragDrop(target);
+}
+
+static HRESULT openRecycleFolder(IShellFolder **outFolder, PIDLIST_ABSOLUTE *outPidl)
+{
+    *outFolder = NULL;
+    if (outPidl) *outPidl = NULL;
+    IShellFolder *desktop = NULL;
+    PIDLIST_ABSOLUTE pidl = NULL;
+    HRESULT hr = SHGetDesktopFolder(&desktop);
+    if (SUCCEEDED(hr))
+        hr = SHGetSpecialFolderLocation(NULL, CSIDL_BITBUCKET, &pidl);
+    if (SUCCEEDED(hr))
+        hr = IShellFolder_BindToObject(desktop, pidl, NULL, &IID_IShellFolder, (void **)outFolder);
+    if (desktop) IShellFolder_Release(desktop);
+    if (SUCCEEDED(hr) && outPidl) *outPidl = pidl;
+    else CoTaskMemFree(pidl);
+    return hr;
+}
+
+static int compareRecycleEntries(const void *a, const void *b)
+{
+    const Entry *x = a, *y = b;
+    if (x->folder != y->folder) return y->folder - x->folder;
+    return StrCmpLogicalW(x->name, y->name);
+}
+
+DWORD scanRecycleBin(int folderIcon, Entry **result, int *length)
+{
+    *result = NULL;
+    *length = 0;
+    IShellFolder *bin = NULL;
+    PIDLIST_ABSOLUTE binPidl = NULL;
+    IEnumIDList *enumerator = NULL;
+    HRESULT hr = openRecycleFolder(&bin, &binPidl);
+    if (SUCCEEDED(hr)) {
+        hr = IShellFolder_EnumObjects(bin, NULL,
+            SHCONTF_FOLDERS | SHCONTF_NONFOLDERS | SHCONTF_INCLUDEHIDDEN, &enumerator);
+    }
+    if (FAILED(hr) || !enumerator) {
+        if (bin) IShellFolder_Release(bin);
+        CoTaskMemFree(binPidl);
+        return SUCCEEDED(hr) ? ERROR_SUCCESS : (DWORD)hr;
+    }
+
+    Entry *items = NULL;
+    int n = 0, capacity = 0;
+    DWORD err = ERROR_SUCCESS;
+    PITEMID_CHILD child = NULL;
+    ULONG fetched = 0;
+    while (IEnumIDList_Next(enumerator, 1, &child, &fetched) == S_OK && fetched == 1) {
+        if (n == capacity) {
+            if (capacity > INT_MAX / 2) {
+                CoTaskMemFree(child);
+                err = ERROR_OUTOFMEMORY;
+                break;
+            }
+            capacity = capacity ? capacity * 2 : 64;
+            Entry *tmp = realloc(items, (size_t)capacity * sizeof *items);
+            if (!tmp) {
+                CoTaskMemFree(child);
+                err = ERROR_OUTOFMEMORY;
+                break;
+            }
+            items = tmp;
+        }
+        Entry *e = &items[n++];
+        memset(e, 0, sizeof *e);
+        STRRET str;
+        if (SUCCEEDED(IShellFolder_GetDisplayNameOf(bin, child, SHGDN_NORMAL, &str)))
+            StrRetToBufW(&str, child, e->name, ARRAYSIZE(e->name));
+        WIN32_FIND_DATAW fd = {0};
+        if (SUCCEEDED(SHGetDataFromIDListW(bin, child, SHGDFIL_FINDDATA, &fd, sizeof fd))) {
+            e->folder = !!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
+            e->modified = fd.ftLastWriteTime;
+            e->size = ((ULONGLONG)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
+        } else {
+            SFGAOF attrs = SFGAO_FOLDER;
+            if (SUCCEEDED(IShellFolder_GetAttributesOf(bin, 1, (PCUITEMID_CHILD_ARRAY)&child, &attrs)))
+                e->folder = !!(attrs & SFGAO_FOLDER);
+        }
+        e->icon = e->folder ? folderIcon : -1;
+        PIDLIST_ABSOLUTE full = ILCombine(binPidl, child);
+        if (full) {
+            SHFILEINFOW info = {0};
+            if (SHGetFileInfoW((LPCWSTR)full, 0, &info, sizeof info,
+                               SHGFI_PIDL | SHGFI_SYSICONINDEX | SHGFI_SMALLICON))
+                e->icon = info.iIcon;
+            CoTaskMemFree(full);
+        }
+        e->pidl = child;
+    }
+    IEnumIDList_Release(enumerator);
+    IShellFolder_Release(bin);
+    CoTaskMemFree(binPidl);
+    if (err) {
+        freeEntries(items, n);
+        return err;
+    }
+    if (n > 1) qsort(items, (size_t)n, sizeof *items, compareRecycleEntries);
+    *result = items;
+    *length = n;
+    return ERROR_SUCCESS;
+}
+
+BOOL recycleBinHasItems(void)
+{
+    SHQUERYRBINFO info = { .cbSize = sizeof info };
+    return SHQueryRecycleBinW(NULL, &info) == S_OK && info.i64NumItems > 0;
+}
+
+HRESULT emptyRecycleBin(HWND owner)
+{
+    return SHEmptyRecycleBinW(owner, NULL, 0);
+}
+
+HRESULT invokeRecycleVerb(HWND owner, void *const *pidls, int count, const char *verb)
+{
+    if (!pidls || count <= 0 || !verb) return E_INVALIDARG;
+    IShellFolder *bin = NULL;
+    HRESULT hr = openRecycleFolder(&bin, NULL);
+    if (FAILED(hr)) return hr;
+    IContextMenu *menu = NULL;
+    hr = IShellFolder_GetUIObjectOf(bin, owner, (UINT)count, (PCUITEMID_CHILD_ARRAY)pidls,
+                                    &IID_IContextMenu, NULL, (void **)&menu);
+    if (SUCCEEDED(hr)) {
+        HMENU popup = CreatePopupMenu();
+        if (popup) {
+            hr = IContextMenu_QueryContextMenu(menu, popup, 0, 1, 0x7fff, CMF_NORMAL);
+            if (SUCCEEDED(hr)) {
+                CMINVOKECOMMANDINFOEX info = {
+                    .cbSize = sizeof info,
+                    .hwnd = owner,
+                    .lpVerb = verb,
+                    .nShow = SW_SHOWNORMAL
+                };
+                hr = IContextMenu_InvokeCommand(menu, (LPCMINVOKECOMMANDINFO)&info);
+            }
+            DestroyMenu(popup);
+        } else {
+            hr = E_OUTOFMEMORY;
+        }
+        IContextMenu_Release(menu);
+    }
+    IShellFolder_Release(bin);
+    return hr;
 }

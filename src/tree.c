@@ -6,11 +6,12 @@
 #include <shlwapi.h>
 #include <stdlib.h>
 #include "selection.h"
+#include "fileops.h"
 #include "filer.h"
 
 static HWND tree;
 static int folderIcon;
-static HTREEITEM desktopNode, computerNode, controlPanelNode;
+static HTREEITEM desktopNode, computerNode, controlPanelNode, recycleBinNode;
 static WCHAR desktopPath[MAX_PATH];
 
 HWND createTree(HWND owner, HINSTANCE instance, HIMAGELIST images, int icon)
@@ -33,6 +34,34 @@ HTREEITEM treeControlPanel(void)
     return controlPanelNode;
 }
 
+HTREEITEM treeRecycleBin(void)
+{
+    return recycleBinNode;
+}
+
+static int specialFolderIcon(int csidl)
+{
+    int icon = folderIcon;
+    PIDLIST_ABSOLUTE pidl = NULL;
+    if (SHGetSpecialFolderLocation(NULL, csidl, &pidl) == S_OK) {
+        SHFILEINFOW info = {0};
+        if (SHGetFileInfoW((LPCWSTR)pidl, 0, &info, sizeof info,
+                           SHGFI_PIDL | SHGFI_SYSICONINDEX | SHGFI_SMALLICON))
+            icon = info.iIcon;
+        CoTaskMemFree(pidl);
+    }
+    return icon;
+}
+
+void treeUpdateRecycleIcon(void)
+{
+    if (!recycleBinNode) return;
+    int icon = specialFolderIcon(CSIDL_BITBUCKET);
+    TVITEMW item = { .mask = TVIF_IMAGE | TVIF_SELECTEDIMAGE, .hItem = recycleBinNode,
+                     .iImage = icon, .iSelectedImage = icon };
+    TreeView_SetItem(tree, &item);
+}
+
 void nodeName(HTREEITEM node, WCHAR *name)
 {
     TVITEMW item = { .mask = TVIF_TEXT, .hItem = node,
@@ -43,7 +72,7 @@ void nodeName(HTREEITEM node, WCHAR *name)
 
 BOOL nodePath(HTREEITEM node, WCHAR *path)
 {
-    if (!node || node == computerNode || node == controlPanelNode) return FALSE;
+    if (!node || node == computerNode || node == controlPanelNode || node == recycleBinNode) return FALSE;
     if (node == desktopNode) {
         wcscpy(path, desktopPath);
         return TRUE;
@@ -81,7 +110,8 @@ void populateTree(HTREEITEM node, Entry *items, int n)
 
 static BOOL expandNode(HTREEITEM node)
 {
-    if (node == computerNode || node == controlPanelNode || TreeView_GetChild(tree, node)) return TRUE;
+    if (node == computerNode || node == controlPanelNode || node == recycleBinNode ||
+        TreeView_GetChild(tree, node)) return TRUE;
     WCHAR path[MAX_PATH];
     if (!nodePath(node, path)) { report(L"フォルダー", ERROR_FILENAME_EXCED_RANGE); return FALSE; }
     Entry *items;
@@ -233,18 +263,16 @@ HTREEITEM loadTreeRoots(void)
         desktopNode = insertNode(TVI_ROOT, TVI_FIRST, L"デスクトップ", icon);
         if (!start) start = desktopNode;
     }
-    PIDLIST_ABSOLUTE controls = NULL;
-    int controlIcon = folderIcon;
-    if (SHGetSpecialFolderLocation(NULL, CSIDL_CONTROLS, &controls) == S_OK) {
-        SHFILEINFOW info = {0};
-        if (SHGetFileInfoW((LPCWSTR)controls, 0, &info, sizeof info,
-                           SHGFI_PIDL | SHGFI_SYSICONINDEX | SHGFI_SMALLICON))
-            controlIcon = info.iIcon;
-        CoTaskMemFree(controls);
-    }
-    controlPanelNode = insertNode(TVI_ROOT, TVI_LAST, CONTROL_PANEL_LABEL, controlIcon);
+    controlPanelNode = insertNode(TVI_ROOT, TVI_LAST, CONTROL_PANEL_LABEL,
+                                  specialFolderIcon(CSIDL_CONTROLS));
     if (controlPanelNode) {
         TVITEMW item = { .mask = TVIF_CHILDREN, .hItem = controlPanelNode, .cChildren = 0 };
+        TreeView_SetItem(tree, &item);
+    }
+    recycleBinNode = insertNode(TVI_ROOT, TVI_LAST, RECYCLE_BIN_LABEL,
+                                specialFolderIcon(CSIDL_BITBUCKET));
+    if (recycleBinNode) {
+        TVITEMW item = { .mask = TVIF_CHILDREN, .hItem = recycleBinNode, .cChildren = 0 };
         TreeView_SetItem(tree, &item);
     }
     if (!start) start = computerNode;
@@ -309,7 +337,12 @@ static HTREEITEM treeDropNode(POINT point)
 BOOL treeDropDestination(POINT point, WCHAR *path)
 {
     HTREEITEM node = treeDropNode(point);
-    return node && nodePath(node, path);
+    if (!node) return FALSE;
+    if (node == recycleBinNode) {
+        wcscpy(path, RECYCLE_BIN_TARGET);
+        return TRUE;
+    }
+    return nodePath(node, path);
 }
 
 void treeUpdateDropTarget(POINT point, BOOL active)
