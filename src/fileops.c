@@ -99,7 +99,21 @@ static HRESULT finishOperation(IFileOperation *op, HRESULT hr)
     return hr;
 }
 
-HRESULT deleteFiles(HWND owner, const WCHAR *paths, BOOL recycle)
+static BOOL isWine(void)
+{
+    return GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") != NULL;
+}
+
+static HRESULT deleteWithShell(HWND owner, const WCHAR *paths, BOOL recycle)
+{
+    FILEOP_FLAGS flags = FOF_NOCONFIRMATION | (recycle ? FOF_ALLOWUNDO | FOF_WANTNUKEWARNING : 0);
+    SHFILEOPSTRUCTW op = { .hwnd = owner, .wFunc = FO_DELETE, .pFrom = paths, .fFlags = flags };
+    int result = SHFileOperationW(&op);
+    if (op.fAnyOperationsAborted) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+    return result ? E_FAIL : S_OK;
+}
+
+static HRESULT deleteWithOle(HWND owner, const WCHAR *paths, BOOL recycle)
 {
     IFileOperation *op = NULL;
     DWORD flags = recycle ? FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOF_WANTNUKEWARNING
@@ -114,6 +128,12 @@ HRESULT deleteFiles(HWND owner, const WCHAR *paths, BOOL recycle)
         }
     }
     return finishOperation(op, hr);
+}
+
+HRESULT deleteFiles(HWND owner, const WCHAR *paths, BOOL recycle)
+{
+    return isWine() ? deleteWithShell(owner, paths, recycle)
+                    : deleteWithOle(owner, paths, recycle);
 }
 
 static DWORD readDropEffect(IDataObject *data, const WCHAR *name)
@@ -353,9 +373,8 @@ HRESULT pasteFiles(HWND owner, const WCHAR *folder)
 {
     BOOL move = FALSE;
     DWORD sequence = 0;
-    BOOL wine = GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") != NULL;
-    HRESULT hr = wine ? pasteWithShell(owner, folder, &move, &sequence)
-                      : pasteWithOle(owner, folder, &move, &sequence);
+    HRESULT hr = isWine() ? pasteWithShell(owner, folder, &move, &sequence)
+                          : pasteWithOle(owner, folder, &move, &sequence);
     // A new clipboard selection made during the move must survive.
     if (move && hr == S_OK && sequence && OpenClipboard(owner)) {
         if (GetClipboardSequenceNumber() == sequence) EmptyClipboard();
@@ -477,21 +496,22 @@ static DWORD showDropMenu(HWND owner, POINT screen, DWORD allowed, DWORD preferr
     return DROPEFFECT_NONE;
 }
 
-static HRESULT performDrop(HWND owner, IDataObject *data, const WCHAR *paths,
-                           const WCHAR *dest, BOOL move, BOOL renameCollision)
+static HRESULT dropWithShell(HWND owner, const WCHAR *paths, const WCHAR *dest,
+                             BOOL move, DWORD flags)
 {
-    DWORD flags = FOF_ALLOWUNDO | (renameCollision ? FOF_RENAMEONCOLLISION : 0);
-    BOOL wine = GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") != NULL;
-    if (wine) {
-        WCHAR destBuf[MAX_PATH + 1] = {0};
-        if (wcslen(dest) >= MAX_PATH) return HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE);
-        wcscpy(destBuf, dest);
-        SHFILEOPSTRUCTW op = { .hwnd = owner, .wFunc = move ? FO_MOVE : FO_COPY,
-            .pFrom = paths, .pTo = destBuf, .fFlags = (FILEOP_FLAGS)flags };
-        int result = SHFileOperationW(&op);
-        if (op.fAnyOperationsAborted) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
-        return result ? E_FAIL : S_OK;
-    }
+    WCHAR destBuf[MAX_PATH + 1] = {0};
+    if (wcslen(dest) >= MAX_PATH) return HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE);
+    wcscpy(destBuf, dest);
+    SHFILEOPSTRUCTW op = { .hwnd = owner, .wFunc = move ? FO_MOVE : FO_COPY,
+        .pFrom = paths, .pTo = destBuf, .fFlags = (FILEOP_FLAGS)flags };
+    int result = SHFileOperationW(&op);
+    if (op.fAnyOperationsAborted) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+    return result ? E_FAIL : S_OK;
+}
+
+static HRESULT dropWithOle(HWND owner, IDataObject *data, const WCHAR *dest,
+                           BOOL move, DWORD flags)
+{
     IShellItem *folder = NULL;
     IFileOperation *op = NULL;
     HRESULT hr = SHCreateItemFromParsingName(dest, NULL, &IID_IShellItem, (void **)&folder);
@@ -504,6 +524,14 @@ static HRESULT performDrop(HWND owner, IDataObject *data, const WCHAR *paths,
         IShellItem_Release(folder);
     }
     return finishOperation(op, hr);
+}
+
+static HRESULT performDrop(HWND owner, IDataObject *data, const WCHAR *paths,
+                           const WCHAR *dest, BOOL move, BOOL renameCollision)
+{
+    DWORD flags = FOF_ALLOWUNDO | (renameCollision ? FOF_RENAMEONCOLLISION : 0);
+    return isWine() ? dropWithShell(owner, paths, dest, move, flags)
+                    : dropWithOle(owner, data, dest, move, flags);
 }
 
 typedef struct {
