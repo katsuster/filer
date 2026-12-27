@@ -3,6 +3,7 @@
 #define COBJMACROS
 #include <windows.h>
 #include <shlobj.h>
+#include <sherrors.h>
 #include <shlwapi.h>
 #include <limits.h>
 #include <stdlib.h>
@@ -92,6 +93,8 @@ static HRESULT finishOperation(IFileOperation *op, HRESULT hr)
     if (SUCCEEDED(hr)) {
         BOOL aborted = TRUE;
         hr = IFileOperation_PerformOperations(op);
+        if (hr == COPYENGINE_E_USER_CANCELLED || hr == COPYENGINE_E_CANCELLED)
+            hr = HRESULT_FROM_WIN32(ERROR_CANCELLED);
         if (SUCCEEDED(hr)) hr = IFileOperation_GetAnyOperationsAborted(op, &aborted);
         if (SUCCEEDED(hr) && aborted) hr = HRESULT_FROM_WIN32(ERROR_CANCELLED);
     }

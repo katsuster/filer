@@ -4,6 +4,7 @@
 #include <windowsx.h>
 #include <commctrl.h>
 #include <shellapi.h>
+#include <sherrors.h>
 #include <shlwapi.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -292,6 +293,12 @@ static void refreshAfterPaste(const CommandTarget *target, BOOL fromTree)
     if (reload && currentNode && current[0]) navigate(currentNode, AFTER_PASTE);
 }
 
+static BOOL isCancelled(HRESULT hr)
+{
+    return hr == HRESULT_FROM_WIN32(ERROR_CANCELLED) || hr == E_ABORT ||
+           hr == COPYENGINE_E_USER_CANCELLED || hr == COPYENGINE_E_CANCELLED;
+}
+
 static void invokeRecycleSelection(const char *verb)
 {
     if (currentNode != treeRecycleBin()) return;
@@ -301,7 +308,7 @@ static void invokeRecycleSelection(const char *verb)
     if (!n) return;
     HRESULT hr = invokeRecycleVerb(window, pidls, n, verb);
     free(pidls);
-    if (FAILED(hr) && hr != HRESULT_FROM_WIN32(ERROR_CANCELLED) && hr != E_ABORT)
+    if (FAILED(hr) && !isCancelled(hr))
         report(L"ファイル操作に失敗しました。", (DWORD)hr);
     if (strcmp(verb, "properties")) {
         treeUpdateRecycleIcon();
@@ -312,7 +319,7 @@ static void invokeRecycleSelection(const char *verb)
 static void emptyRecycle(void)
 {
     HRESULT hr = emptyRecycleBin(window);
-    if (FAILED(hr) && hr != HRESULT_FROM_WIN32(ERROR_CANCELLED) && hr != E_ABORT)
+    if (FAILED(hr) && !isCancelled(hr))
         report(RECYCLE_BIN_LABEL, (DWORD)hr);
     treeUpdateRecycleIcon();
     if (currentNode == treeRecycleBin()) navigate(currentNode, RELOAD_FOLDER);
@@ -365,7 +372,7 @@ static void editFiles(UINT command, const CommandTarget *target)
         }
         free(paths);
     }
-    if (FAILED(hr) && hr != HRESULT_FROM_WIN32(ERROR_CANCELLED) && hr != E_ABORT)
+    if (FAILED(hr) && !isCancelled(hr))
         report(L"ファイル操作に失敗しました。", (DWORD)hr);
     if (command == CMD_DELETE) {
         treeUpdateRecycleIcon();
@@ -395,7 +402,7 @@ void dragSelection(POINT origin, BOOL rightButton)
     HRESULT hr = dragFiles(window, list, origin, folder, paths, n, rightButton, &moved);
     active = FALSE;
     free(paths);
-    if (FAILED(hr) && hr != HRESULT_FROM_WIN32(ERROR_CANCELLED) && hr != E_ABORT)
+    if (FAILED(hr) && !isCancelled(hr))
         report(L"ファイル操作に失敗しました。", (DWORD)hr);
     if (moved && currentNode && !wcscmp(current, folder))
         navigate(currentNode, RELOAD_FOLDER);
@@ -659,7 +666,7 @@ static void completeDrop(HWND target, const WCHAR *destPath, BOOL moved, HRESULT
     (void)moved;
     (void)context;
     if (FAILED(hr)) {
-        if (hr != HRESULT_FROM_WIN32(ERROR_CANCELLED) && hr != E_ABORT)
+        if (!isCancelled(hr))
             report(L"ファイル操作に失敗しました。", (DWORD)hr);
         return;
     }
