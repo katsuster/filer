@@ -115,22 +115,166 @@ HRESULT deleteFiles(HWND owner, const WCHAR *paths, BOOL recycle)
     return finishOperation(op, hr);
 }
 
-static BOOL wantsMove(IDataObject *data)
+static DWORD readDropEffect(IDataObject *data, const WCHAR *name)
 {
-    FORMATETC format = { .cfFormat = (CLIPFORMAT)RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT),
+    FORMATETC format = { .cfFormat = (CLIPFORMAT)RegisterClipboardFormatW(name),
                          .dwAspect = DVASPECT_CONTENT, .lindex = -1, .tymed = TYMED_HGLOBAL };
     STGMEDIUM medium;
-    if (!format.cfFormat || FAILED(IDataObject_GetData(data, &format, &medium))) return FALSE;
-    BOOL move = FALSE;
+    if (!format.cfFormat || FAILED(IDataObject_GetData(data, &format, &medium)))
+        return DROPEFFECT_NONE;
+    DWORD value = DROPEFFECT_NONE;
     if (medium.tymed == TYMED_HGLOBAL && GlobalSize(medium.hGlobal) >= sizeof(DWORD)) {
         DWORD *effect = GlobalLock(medium.hGlobal);
         if (effect) {
-            move = *effect == DROPEFFECT_MOVE;
+            value = *effect;
             GlobalUnlock(medium.hGlobal);
         }
     }
     ReleaseStgMedium(&medium);
-    return move;
+    return value;
+}
+
+static BOOL wantsMove(IDataObject *data)
+{
+    return readDropEffect(data, CFSTR_PREFERREDDROPEFFECT) == DROPEFFECT_MOVE;
+}
+
+static BOOL performedMove(IDataObject *data, DWORD effect)
+{
+    if (effect == DROPEFFECT_MOVE) return TRUE;
+    // Explorer uses an optimized move that may return DROPEFFECT_NONE in *pdwEffect.
+    DWORD logical = readDropEffect(data, CFSTR_LOGICALPERFORMEDDROPEFFECT);
+    if (logical != DROPEFFECT_NONE) return (logical & DROPEFFECT_MOVE) != 0;
+    return (readDropEffect(data, CFSTR_PERFORMEDDROPEFFECT) & DROPEFFECT_MOVE) != 0;
+}
+
+typedef struct {
+    IDropSource iface;
+    LONG refs;
+    DWORD button;
+} DropSource;
+
+static HRESULT STDMETHODCALLTYPE dropSourceQueryInterface(IDropSource *self, REFIID riid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IDropSource)) {
+        *out = self;
+        IDropSource_AddRef(self);
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG STDMETHODCALLTYPE dropSourceAddRef(IDropSource *self)
+{
+    DropSource *source = (DropSource *)self;
+    return (ULONG)InterlockedIncrement(&source->refs);
+}
+
+static ULONG STDMETHODCALLTYPE dropSourceRelease(IDropSource *self)
+{
+    DropSource *source = (DropSource *)self;
+    ULONG refs = (ULONG)InterlockedDecrement(&source->refs);
+    if (!refs) free(source);
+    return refs;
+}
+
+static HRESULT STDMETHODCALLTYPE dropSourceQueryContinue(IDropSource *self, BOOL escape, DWORD keyState)
+{
+    DropSource *source = (DropSource *)self;
+    if (escape) return DRAGDROP_S_CANCEL;
+    DWORD other = source->button == MK_LBUTTON ? MK_RBUTTON : MK_LBUTTON;
+    if (keyState & other) return DRAGDROP_S_CANCEL;
+    if (!(keyState & source->button)) return DRAGDROP_S_DROP;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE dropSourceGiveFeedback(IDropSource *self, DWORD effect)
+{
+    (void)self;
+    (void)effect;
+    return DRAGDROP_S_USEDEFAULTCURSORS;
+}
+
+static IDropSourceVtbl dropSourceVtbl = {
+    dropSourceQueryInterface,
+    dropSourceAddRef,
+    dropSourceRelease,
+    dropSourceQueryContinue,
+    dropSourceGiveFeedback
+};
+
+static HRESULT createFileDataObject(HWND owner, const WCHAR *folder, const WCHAR *paths,
+                                    int count, IDataObject **out)
+{
+    *out = NULL;
+    if (!folder || !*folder || count <= 0) return E_INVALIDARG;
+    PIDLIST_ABSOLUTE folderPidl = NULL;
+    IShellFolder *shellFolder = NULL;
+    PITEMID_CHILD *children = NULL;
+    int built = 0;
+
+    HRESULT hr = SHParseDisplayName(folder, NULL, &folderPidl, 0, NULL);
+    if (SUCCEEDED(hr))
+        hr = SHBindToObject(NULL, folderPidl, NULL, &IID_IShellFolder, (void **)&shellFolder);
+    if (SUCCEEDED(hr)) {
+        children = calloc((size_t)count, sizeof *children);
+        if (!children) hr = E_OUTOFMEMORY;
+    }
+    for (const WCHAR *p = paths; SUCCEEDED(hr) && *p && built < count; p += wcslen(p) + 1) {
+        WCHAR name[MAX_PATH];
+        lstrcpynW(name, PathFindFileNameW(p), ARRAYSIZE(name));
+        hr = IShellFolder_ParseDisplayName(shellFolder, NULL, NULL, name, NULL,
+                                           &children[built], NULL);
+        if (SUCCEEDED(hr)) ++built;
+    }
+    if (SUCCEEDED(hr) && built != count) hr = E_INVALIDARG;
+    if (SUCCEEDED(hr)) {
+        hr = IShellFolder_GetUIObjectOf(shellFolder, owner, (UINT)built,
+                                        (PCUITEMID_CHILD_ARRAY)children, &IID_IDataObject, NULL,
+                                        (void **)out);
+    }
+    for (int i = 0; i < built; ++i) CoTaskMemFree(children[i]);
+    free(children);
+    if (shellFolder) IShellFolder_Release(shellFolder);
+    CoTaskMemFree(folderPidl);
+    return hr;
+}
+
+HRESULT dragFiles(HWND owner, HWND sourceList, POINT origin, const WCHAR *folder,
+                  const WCHAR *paths, int count, BOOL rightButton, BOOL *moved)
+{
+    if (moved) *moved = FALSE;
+    IDataObject *data = NULL;
+    HRESULT hr = createFileDataObject(owner, folder, paths, count, &data);
+    if (FAILED(hr)) return hr;
+
+    DropSource *source = calloc(1, sizeof *source);
+    if (!source) {
+        IDataObject_Release(data);
+        return E_OUTOFMEMORY;
+    }
+    source->iface.lpVtbl = &dropSourceVtbl;
+    source->refs = 1;
+    source->button = rightButton ? MK_RBUTTON : MK_LBUTTON;
+
+    IDragSourceHelper *helper = NULL;
+    if (SUCCEEDED(CoCreateInstance(&CLSID_DragDropHelper, NULL, CLSCTX_INPROC_SERVER,
+                                   &IID_IDragSourceHelper, (void **)&helper))) {
+        IDragSourceHelper_InitializeFromWindow(helper, sourceList, &origin, data);
+        IDragSourceHelper_Release(helper);
+    }
+
+    DWORD effect = DROPEFFECT_NONE;
+    hr = DoDragDrop(data, &source->iface, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK,
+                    &effect);
+    if (hr == DRAGDROP_S_DROP && moved)
+        *moved = performedMove(data, effect);
+
+    IDropSource_Release(&source->iface);
+    IDataObject_Release(data);
+    return hr;
 }
 
 /* Snapshot CF_HDROP before calling the shell. Never hold the clipboard open

@@ -441,6 +441,11 @@ LRESULT listNotify(NMHDR *hdr)
     case LVN_ODSTATECHANGED:
         requestStatusUpdate();
         break;
+    case LVN_BEGINDRAG:
+    case LVN_BEGINRDRAG:
+        clearClickSelection();
+        dragSelection(((NMLISTVIEW *)hdr)->ptAction, hdr->code == LVN_BEGINRDRAG);
+        break;
     case LVN_ITEMACTIVATE: {
         int index = ((NMITEMACTIVATE *)hdr)->iItem;
         openSelection(index, GetKeyState(VK_CONTROL) & 0x8000);

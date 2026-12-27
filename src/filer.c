@@ -312,6 +312,34 @@ static void editFiles(UINT command, const CommandTarget *target)
         SendMessageW(window, WM_COMMAND, REFRESH, 0);
 }
 
+void dragSelection(POINT origin, BOOL rightButton)
+{
+    static BOOL active;
+    if (active || !current[0]) return;
+    int n = ListView_GetSelectedCount(list);
+    if (!n) return;
+    size_t capacity = (size_t)n * MAX_PATH + 1;
+    WCHAR *paths = calloc(capacity, sizeof(WCHAR));
+    if (!paths) { report(current, ERROR_OUTOFMEMORY); return; }
+    size_t chars = selectedPaths(paths, capacity, current, n, nextSelected);
+    if (!chars) {
+        free(paths);
+        report(current, ERROR_FILENAME_EXCED_RANGE);
+        return;
+    }
+    WCHAR folder[MAX_PATH];
+    wcscpy(folder, current);
+    BOOL moved = FALSE;
+    active = TRUE;
+    HRESULT hr = dragFiles(window, list, origin, folder, paths, n, rightButton, &moved);
+    active = FALSE;
+    free(paths);
+    if (FAILED(hr) && hr != HRESULT_FROM_WIN32(ERROR_CANCELLED) && hr != E_ABORT)
+        report(L"ファイル操作に失敗しました。", (DWORD)hr);
+    if (moved && currentNode && !wcscmp(current, folder))
+        navigate(currentNode, RELOAD_FOLDER);
+}
+
 static void createItem(BOOL folder)
 {
     if (!currentNode || !current[0]) return;
