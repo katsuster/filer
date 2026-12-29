@@ -7,6 +7,7 @@
 
 /* Window services and actions shared by the two views. */
 int px(int value);
+int unpx(int value);
 void report(const WCHAR *path, DWORD code);
 const WCHAR *currentPath(void);
 BOOL openNode(HTREEITEM node);
@@ -17,5 +18,6 @@ void listRenamed(const WCHAR *name);
 void dragSelection(POINT origin, BOOL rightButton);
 void dragTreeNode(HTREEITEM node, POINT origin, BOOL rightButton);
 void requestStatusUpdate(void);
+void requestColumnsSave(void);
 
 #endif

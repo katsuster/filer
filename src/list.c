@@ -21,6 +21,9 @@ typedef struct {
     UINT state;
 } Row;
 enum { COL_NAME, COL_MODIFIED, COL_TYPE, COL_SIZE, COL_COUNT };
+_Static_assert((int)COL_COUNT == (int)DETAIL_COLUMN_COUNT, "Detail column count must match");
+static int detailWidths[COL_COUNT] = { 290, 155, 165, 100 };
+static int savedWidths[COL_COUNT] = { 290, 155, 165, 100 };
 static int sortColumn = COL_NAME;
 static BOOL descending;
 static Row *rows;
@@ -184,7 +187,57 @@ static void sortByColumn(int column)
     updateSortArrow();
 }
 
-HWND createList(HWND owner, HINSTANCE instance, HIMAGELIST images)
+static void captureDetailWidths(void)
+{
+    if (viewMode != CMD_VIEW_DETAILS || !list) return;
+    for (int i = 0; i < COL_COUNT; ++i) {
+        int currentPx = ListView_GetColumnWidth(list, i);
+        if (currentPx > 0 && currentPx != px(detailWidths[i]))
+            detailWidths[i] = unpx(currentPx);
+    }
+}
+
+static void applyDetailWidths(void)
+{
+    if (!list) return;
+    for (int i = 0; i < COL_COUNT; ++i)
+        ListView_SetColumnWidth(list, i, px(detailWidths[i]));
+}
+
+void listSyncDetailColumns(BOOL persist)
+{
+    captureDetailWidths();
+    if (!persist) return;
+    BOOL changed = FALSE;
+    for (int i = 0; i < COL_COUNT; ++i) {
+        if (detailWidths[i] != savedWidths[i]) {
+            changed = TRUE;
+            break;
+        }
+    }
+    if (!changed) return;
+    if (saveDetailColumns(detailWidths)) {
+        for (int i = 0; i < COL_COUNT; ++i)
+            savedWidths[i] = detailWidths[i];
+    }
+}
+
+static LRESULT CALLBACK listSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
+                                         UINT_PTR id, DWORD_PTR data)
+{
+    (void)data;
+    if (msg == WM_NOTIFY && viewMode == CMD_VIEW_DETAILS) {
+        const NMHDR *hdr = (const NMHDR *)lp;
+        if (hdr->code == HDN_ENDTRACKW || hdr->code == HDN_DIVIDERDBLCLICKW)
+            requestColumnsSave();
+    } else if (msg == WM_NCDESTROY) {
+        RemoveWindowSubclass(hwnd, listSubclassProc, id);
+    }
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
+HWND createList(HWND owner, HINSTANCE instance, HIMAGELIST images,
+                const int initialWidths[DETAIL_COLUMN_COUNT])
 {
     DWORD style = WS_VISIBLE | WS_CHILD;
     list = CreateWindowExW(0, WC_LISTVIEWW, NULL, style | WS_TABSTOP | LVS_REPORT | LVS_AUTOARRANGE |
@@ -192,12 +245,13 @@ HWND createList(HWND owner, HINSTANCE instance, HIMAGELIST images)
     if (!list) return NULL;
     ListView_SetExtendedListViewStyle(list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
     WCHAR *labels[] = { L"名前", L"更新日時", L"種類", L"サイズ" };
-    int widths[] = { 290, 155, 165, 100 };
     for (int i = 0; i < COL_COUNT; ++i) {
+        detailWidths[i] = savedWidths[i] = initialWidths[i];
         LVCOLUMNW col = { .mask = LVCF_FMT | LVCF_TEXT | LVCF_WIDTH,
-            .fmt = i == COL_SIZE ? LVCFMT_RIGHT : LVCFMT_LEFT, .cx = px(widths[i]), .pszText = labels[i] };
+            .fmt = i == COL_SIZE ? LVCFMT_RIGHT : LVCFMT_LEFT, .cx = px(detailWidths[i]), .pszText = labels[i] };
         ListView_InsertColumn(list, i, &col);
     }
+    SetWindowSubclass(list, listSubclassProc, 1, 0);
     updateSortArrow();
     SHFILEINFOW info = {0};
     ListView_SetImageList(list, images, LVSIL_SMALL);
@@ -363,6 +417,7 @@ BOOL listSelectName(const WCHAR *name)
 void changeView(UINT mode)
 {
     if (mode == viewMode) return;
+    if (viewMode == CMD_VIEW_DETAILS) captureDetailWidths();
     int anchor = ListView_GetNextItem(list, -1, LVNI_FOCUSED);
     if (anchor < 0) anchor = ListView_GetNextItem(list, -1, LVNI_SELECTED);
 
@@ -373,7 +428,10 @@ void changeView(UINT mode)
     if (mode == CMD_VIEW_LIST) ListView_SetColumnWidth(list, 0, px(190));
     if (mode == CMD_VIEW_ICONS) ListView_SetIconSpacing(list, px(108), px(86));
     viewMode = mode;
-    if (mode == CMD_VIEW_DETAILS) updateSortArrow();
+    if (mode == CMD_VIEW_DETAILS) {
+        applyDetailWidths();
+        updateSortArrow();
+    }
     if (anchor >= 0) ListView_EnsureVisible(list, anchor, FALSE);
     InvalidateRect(list, NULL, TRUE);
 }

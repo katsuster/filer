@@ -14,6 +14,7 @@
 #include "selection.h"
 #include "history.h"
 #include "directory.h"
+#include "settings.h"
 #include "tree.h"
 #include "list.h"
 #include "filer.h"
@@ -34,6 +35,7 @@ const WCHAR *currentPath(void)
 }
 
 int px(int v) { return MulDiv(v, dpi, 96); }
+int unpx(int v) { return MulDiv(v, 96, dpi); }
 
 void report(const WCHAR *path, DWORD code)
 {
@@ -45,13 +47,20 @@ void report(const WCHAR *path, DWORD code)
 }
 
 #define WM_UPDATE_SELECTION (WM_APP + 1)
-static BOOL selectionUpdatePending;
+#define WM_SAVE_COLUMNS (WM_APP + 3)
+static BOOL selectionUpdatePending, columnsSavePending;
 
 void requestStatusUpdate(void)
 {
     // Coalesce notifications from a single multi-selection gesture.
     if (!selectionUpdatePending)
         selectionUpdatePending = PostMessageW(window, WM_UPDATE_SELECTION, 0, 0);
+}
+
+void requestColumnsSave(void)
+{
+    if (!columnsSavePending)
+        columnsSavePending = PostMessageW(window, WM_SAVE_COLUMNS, 0, 0);
 }
 
 static void updateStatus(void)
@@ -718,8 +727,10 @@ static BOOL createControls(HINSTANCE instance)
     HIMAGELIST images = (HIMAGELIST)SHGetFileInfoW(L"folder", FILE_ATTRIBUTE_DIRECTORY,
         &info, sizeof info, SHGFI_SYSICONINDEX | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES);
     folderIcon = info.iIcon;
+    Settings settings;
+    loadSettings(&settings);
     tree = createTree(window, instance, images, folderIcon);
-    list = createList(window, instance, images);
+    list = createList(window, instance, images, settings.detailColumns);
     DWORD style = WS_VISIBLE | WS_CHILD;
     status = CreateWindowExW(0, STATUSCLASSNAMEW, NULL, style | SBARS_SIZEGRIP,
         0,0,0,0, window, (HMENU)3, instance, NULL);
@@ -845,6 +856,10 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         selectionUpdatePending = FALSE;
         updateStatus();
         return 0;
+    case WM_SAVE_COLUMNS:
+        columnsSavePending = FALSE;
+        listSyncDetailColumns(TRUE);
+        return 0;
     case WM_NOTIFY:
         return notify((NMHDR *)lp);
     case WM_INITMENU: {
@@ -860,6 +875,7 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
     case WM_DESTROY:
+        listSyncDetailColumns(TRUE);
         revokeDropTarget(tree);
         revokeDropTarget(list);
         PostQuitMessage(0);

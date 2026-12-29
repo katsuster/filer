@@ -3,10 +3,13 @@
 
 #include "directory.h"
 #include "selection.h"
+#include "settings.h"
 #include <commctrl.h>
 
-HWND createList(HWND owner, HINSTANCE instance, HIMAGELIST images);
+HWND createList(HWND owner, HINSTANCE instance, HIMAGELIST images,
+                const int initialWidths[DETAIL_COLUMN_COUNT]);
 void freeList(void);
+void listSyncDetailColumns(BOOL persist);
 /* Borrows items until the next successful replacement or freeList. */
 BOOL listSetEntries(Entry *items, int n, BOOL drives);
 const Entry *listEntry(int row);

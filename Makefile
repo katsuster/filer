@@ -3,9 +3,9 @@ CC = $(CROSS)gcc
 RC = $(CROSS)windres
 
 SOURCES = src/filer.c src/tree.c src/list.c src/directory.c \
-          src/menu.c src/history.c src/selection.c src/fileops.c
+          src/menu.c src/history.c src/selection.c src/fileops.c src/settings.c
 HEADERS = src/filer.h src/tree.h src/list.h src/directory.h \
-          src/menu.h src/history.h src/selection.h src/fileops.h src/resource.h
+          src/menu.h src/history.h src/selection.h src/fileops.h src/settings.h src/resource.h
 
 build/filer.exe: $(SOURCES) $(HEADERS) build/resources.o
 	$(CC) -std=c11 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -Wall -Wextra -Wpedantic -municode -mwindows -s $(filter %.c %.o,$^) -o $@ -lcomctl32 -lshell32 -lshlwapi -lgdi32 -lole32 -luuid
