@@ -409,30 +409,30 @@ static WCHAR *extractDropPaths(IDataObject *data)
                          .lindex = -1, .tymed = TYMED_HGLOBAL };
     STGMEDIUM medium;
     if (FAILED(IDataObject_GetData(data, &format, &medium))) return NULL;
+
     WCHAR *paths = NULL;
-    if (medium.tymed == TYMED_HGLOBAL) {
-        HDROP drop = (HDROP)GlobalLock(medium.hGlobal);
-        if (drop) {
-            UINT count = DragQueryFileW(drop, 0xffffffff, NULL, 0);
-            if (count) {
-                paths = calloc((size_t)count * MAX_PATH + 1, sizeof(WCHAR));
-                if (paths) {
-                    WCHAR *p = paths;
-                    for (UINT i = 0; i < count; ++i) {
-                        UINT len = DragQueryFileW(drop, i, NULL, 0);
-                        if (!len || len >= MAX_PATH || DragQueryFileW(drop, i, p, MAX_PATH) != len ||
-                            PathIsRelativeW(p) || wcspbrk(p, L"*?")) {
-                            free(paths);
-                            paths = NULL;
-                            break;
-                        }
-                        p += len + 1;
-                    }
-                }
-            }
-            GlobalUnlock(medium.hGlobal);
+    HDROP drop = NULL;
+    if (medium.tymed != TYMED_HGLOBAL) goto done;
+    drop = (HDROP)GlobalLock(medium.hGlobal);
+    if (!drop) goto done;
+    UINT count = DragQueryFileW(drop, 0xffffffff, NULL, 0);
+    if (!count) goto done;
+    paths = calloc((size_t)count * MAX_PATH + 1, sizeof(WCHAR));
+    if (!paths) goto done;
+
+    WCHAR *p = paths;
+    for (UINT i = 0; i < count; ++i) {
+        UINT len = DragQueryFileW(drop, i, NULL, 0);
+        if (!len || len >= MAX_PATH || DragQueryFileW(drop, i, p, MAX_PATH) != len ||
+            PathIsRelativeW(p) || wcspbrk(p, L"*?")) {
+            free(paths);
+            paths = NULL;
+            goto done;
         }
+        p += len + 1;
     }
+done:
+    if (drop) GlobalUnlock(medium.hGlobal);
     ReleaseStgMedium(&medium);
     return paths;
 }
